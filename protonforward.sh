@@ -204,11 +204,27 @@ update_firewall() {
   } | nft -f -
 }
 
+# A Proton .conf in /config replaces the three WIREGUARD_ variables.
+read_config() {
+  set -- /config/*.conf
+  [ -f "$1" ] || return 0
+  [ $# = 1 ] || die "Found $# .conf files in /config. Keep only the one to use"
+  WIREGUARD_PRIVATE_KEY=$(conf_value PrivateKey "$1")
+  WIREGUARD_PUBLIC_KEY=$(conf_value PublicKey "$1")
+  WIREGUARD_ENDPOINT=$(conf_value Endpoint "$1")
+  [ -n "$WIREGUARD_PRIVATE_KEY" ] && [ -n "$WIREGUARD_PUBLIC_KEY" ] && [ -n "$WIREGUARD_ENDPOINT" ] ||
+    die "${1##*/} needs a PrivateKey, PublicKey and Endpoint. Download it again from Proton"
+  log "Using ${1##*/}"
+}
+conf_value() { tr -d '\r' < "$2" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p" | head -n 1; }
+
 rm -f "$PORT_FILE"
 load_firewall ""
 trap 'exit 0' TERM INT
 
-: "${WIREGUARD_PRIVATE_KEY:?is required}" "${WIREGUARD_PUBLIC_KEY:?is required}" "${WIREGUARD_ENDPOINT:?is required}"
+read_config
+[ -n "${WIREGUARD_PRIVATE_KEY:-}" ] && [ -n "${WIREGUARD_PUBLIC_KEY:-}" ] && [ -n "${WIREGUARD_ENDPOINT:-}" ] ||
+  die "Put your Proton WireGuard .conf file in /config, or set WIREGUARD_PRIVATE_KEY, WIREGUARD_PUBLIC_KEY and WIREGUARD_ENDPOINT"
 echo "$WIREGUARD_ENDPOINT" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$' ||
   die "WIREGUARD_ENDPOINT must be an IP and port, such as 203.0.113.5:51820"
 

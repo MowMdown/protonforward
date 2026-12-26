@@ -67,12 +67,19 @@ case $suite in
     -e CLIENT_5_TYPE=transmission -e CLIENT_5_PORT=9999) ;;
   killswitch) opts=(-e CLIENT_1_PORT=8484) ;;
 esac
+# The remote suite uses a .conf file, with Windows line endings as the worst case
+keys=(-e WIREGUARD_PRIVATE_KEY="$cpriv" -e WIREGUARD_PUBLIC_KEY="$spub" -e "WIREGUARD_ENDPOINT=$wan.10:51820")
+if [ "$suite" = remote ]; then
+  mkdir "$tmp/config"
+  printf '%s\r\n' '[Interface]' '# NAT-PMP (Port Forwarding) = on' "PrivateKey = $cpriv" 'Address = 10.2.0.2/32, 2a07:b944::2:2/128' 'DNS = 10.2.0.1' '' \
+    '[Peer]' '# CH#1' "PublicKey = $spub" 'AllowedIPs = 0.0.0.0/0, ::/0' '# Endpoint = [2001:db8::1]:51820' "Endpoint = $wan.10:51820" > "$tmp/config/wg-CH-1.conf"
+  keys=(-v "$tmp/config:/config:ro")
+fi
 # rp_filter=1 is the strictest host setting
 vip=$wan.40
 docker run -d --name "$p-vpn" --network "$p-wan" --ip $vip --cap-add NET_ADMIN -p 127.0.0.1::8484 \
   --sysctl net.ipv4.conf.all.src_valid_mark=1 --sysctl net.ipv4.conf.all.rp_filter=1 \
-  -e WIREGUARD_PRIVATE_KEY="$cpriv" -e WIREGUARD_PUBLIC_KEY="$spub" -e WIREGUARD_ENDPOINT=$wan.10:51820 \
-  "${opts[@]}" protonforward:test >/dev/null
+  "${keys[@]}" "${opts[@]}" protonforward:test >/dev/null
 sleep 2
 [ "$(docker inspect -f '{{.State.Running}}' "$p-vpn")" = true ] || { echo "FAIL  protonforward didn't start"; docker logs "$p-vpn" 2>&1 | tail; exit 1; }
 client() { local c=$1; shift; docker run -d --name "$p-$c" --network "container:$p-vpn" "$@" >/dev/null; }
@@ -136,6 +143,7 @@ remote)
   docker exec -d "$p-lan" socat TCP-LISTEN:8484,fork,reuseaddr TCP:$vip:8484
   qbit client 8484 "$hash"; qbit client2 8485 "$hash"; client client4 lscr.io/linuxserver/deluge
   wait_for 90 '[ "$(logged "my qbit: .*now listening")" = 1 ] && [ "$(logged refused)" -ge 2 ]'
+  ok "the .conf file is used" "$(logged 'Using wg-CH-1.conf')" 1
   ok "CLIENT_1 is updated by IP and password" "$(logged "my qbit: now listening on port 40001")" 1
   ok "Proton's port is logged with the name" "$(logged 'forwarded port 40001 for my qbit')" 1
   ok "peers can reach it" "$(peer_soon 40001)" open

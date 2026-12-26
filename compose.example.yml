@@ -9,11 +9,10 @@ services:
       net.ipv4.conf.all.src_valid_mark: 1
     ports:
       - "8484:8484/tcp"     # qBittorrent WebUI
+    volumes:
+      - ./protonforward:/config:ro   # put your Proton .conf file here
     environment:
       TZ: America/New_York
-      WIREGUARD_PRIVATE_KEY: ${WIREGUARD_PRIVATE_KEY}
-      WIREGUARD_PUBLIC_KEY: ${WIREGUARD_PUBLIC_KEY}
-      WIREGUARD_ENDPOINT: ${WIREGUARD_ENDPOINT}
 
       CLIENT_1_TYPE: qbittorrent
       CLIENT_1_NAME: qbittorrent

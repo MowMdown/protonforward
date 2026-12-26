@@ -7,13 +7,16 @@ switch, and Proton's forwarded port sent to your client whenever it changes.
 
 1. At account.protonvpn.com, go to **Downloads → WireGuard configuration**. Turn
    on **NAT-PMP (Port Forwarding)**, choose a P2P server, and create the config.
-2. Copy three values from it:
+2. Put the downloaded `.conf` file in the folder mounted at `/config`. Any name
+   works, but keep only one there. Or set these variables from it instead:
 
    | Config file | Variable |
    |---|---|
    | `PrivateKey` | `WIREGUARD_PRIVATE_KEY` |
    | `PublicKey` | `WIREGUARD_PUBLIC_KEY` |
    | `Endpoint` | `WIREGUARD_ENDPOINT` |
+
+   If both are there, the file is used.
 
 3. Start it with your torrent client on its network. See
    [compose.example.yml](compose.example.yml).
