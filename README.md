@@ -27,6 +27,7 @@ Up to five, numbered `CLIENT_1_` to `CLIENT_5_`. Each gets its own Proton port.
 | Variable | Default | |
 |---|---|---|
 | `CLIENT_1_TYPE` | `qbittorrent` | `qbittorrent`, `transmission` or `deluge` |
+| `CLIENT_1_NAME` | type and port | What the log calls it, such as the container's name |
 | `CLIENT_1_HOST` | `127.0.0.1` | Or a private IP, such as your server's |
 | `CLIENT_1_PORT` | none | **WebUI** port, not the torrent port |
 | `CLIENT_1_USER` | none | qBittorrent and Transmission |
@@ -34,6 +35,7 @@ Up to five, numbered `CLIENT_1_` to `CLIENT_5_`. Each gets its own Proton port.
 
 ```yaml
       CLIENT_1_TYPE: qbittorrent
+      CLIENT_1_NAME: qbittorrent-vpn
       CLIENT_1_PORT: 8484
       CLIENT_1_USER: admin
       CLIENT_1_PASS: ${QBIT_PASSWORD}

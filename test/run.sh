@@ -12,6 +12,7 @@ if [ $# = 0 ]; then
 FROM alpine:3.22
 RUN apk add --no-cache python3 iproute2 nftables wireguard-tools-wg dnsmasq curl tcpdump socat
 D
+  for i in qbittorrent transmission deluge; do docker pull -q lscr.io/linuxserver/$i >/dev/null || exit 1; done
   out=$(mktemp -d); pids=()
   for s in "${suites[@]}"; do "$0" "$s" >"$out/$s" 2>&1 & pids+=($!); done
   bad=0
@@ -61,7 +62,7 @@ case $suite in
   clients) opts=(-e CLIENT_1_TYPE=qbittorrent -e CLIENT_1_PORT=8484 -e CLIENT_2_PORT=8485
     -e CLIENT_3_TYPE=transmission -e CLIENT_3_PORT=9091 -e CLIENT_3_USER=me -e 'CLIENT_3_PASS=se"cr$et'
     -e CLIENT_4_TYPE=deluge -e CLIENT_4_PORT=8112 -e CLIENT_5_PORT=8486) ;;
-  remote) opts=(-e "CLIENT_1_HOST=$wan.30" -e CLIENT_1_PORT=8484 -e CLIENT_1_USER=admin -e CLIENT_1_PASS=adminadmin
+  remote) opts=(-e "CLIENT_1_NAME=my qbit" -e "CLIENT_1_HOST=$wan.30" -e CLIENT_1_PORT=8484 -e CLIENT_1_USER=admin -e CLIENT_1_PASS=adminadmin
     -e CLIENT_2_PORT=8485 -e CLIENT_4_TYPE=deluge -e CLIENT_4_PORT=8112 -e CLIENT_4_PASS=wrong
     -e CLIENT_5_TYPE=transmission -e CLIENT_5_PORT=9999) ;;
   killswitch) opts=(-e CLIENT_1_PORT=8484) ;;
@@ -105,7 +106,8 @@ clients)
   qbit client 8484; qbit client2 8485; qbit client5 8486
   client client3 -e USER=me -e 'PASS=se"cr$et' lscr.io/linuxserver/transmission
   client client4 lscr.io/linuxserver/deluge
-  wait_for 90 '[ "$(logged "now listens on port 4[01]00")" = 5 ]'
+  wait_for 90 '[ "$(logged "now listening on port 4[01]00")" = 5 ]'
+  ok "a normal start logs no problems" "$(logged 'Still trying\|refused')" 0
   ok "each qBittorrent gets its own port" "$(qport 8484) $(qport 8485) $(qport 8486)" "40001 41001 41004"
   ok "qBittorrent is bound to wg0" "$(prefs 8484 | grep -o '"current_network_interface":"[^"]*"')" '"current_network_interface":"wg0"'
   ok "peers reach CLIENT_1 (qbittorrent)" "$(peer_soon 40001)" open
@@ -121,7 +123,8 @@ clients)
   docker exec "$p-vpn" ip route replace default via $wan.30 dev eth0
   ok "WebUI opens from another subnet" "$(docker exec "$p-lan" curl -s -m 5 --interface 172.31.99.1 -o /dev/null -w '%{http_code}' http://$vip:8484)" 200
   set_port 40101
-  wait_for 80 '[ "$(logged "now listens on port 4[01]10")" = 5 ]'
+  wait_for 80 '[ "$(logged "now listening on port 4[01]10")" = 5 ]'
+  ok "port changes log no problems" "$(logged 'Still trying\|refused')" 0
   ok "port changes reach every qBittorrent" "$(qport 8484) $(qport 8485) $(qport 8486)" "40101 41101 41104"
   for i in 40101 56789 56790 56791 56792; do ok "peers can still connect ($i)" "$(peer_soon $i)" open; done
   ok "old port is closed" "$(peer 40001)" closed
@@ -132,17 +135,20 @@ remote)
   hash='Password_PBKDF2="@ByteArray(ARQ77eY1NUZaQsuDHbIMCA==:0WMRkYTUWVT9wVvdDtHAjU9b3b7uB8NR1Gur2hmQCvCDpm39Q+PsJRJPaCU51dEiz+dTzh8qbPsL8WkFljQYFQ==)"'
   docker exec -d "$p-lan" socat TCP-LISTEN:8484,fork,reuseaddr TCP:$vip:8484
   qbit client 8484 "$hash"; qbit client2 8485 "$hash"; client client4 lscr.io/linuxserver/deluge
-  wait_for 90 '[ "$(logged "CLIENT_1: .* now listens")" = 1 ] && [ "$(logged refused)" -ge 2 ]'
-  ok "CLIENT_1 is updated by IP and password" "$(logged "CLIENT_1: qbittorrent at $wan.30:8484 now listens on port 40001")" 1
+  wait_for 90 '[ "$(logged "my qbit: .*now listening")" = 1 ] && [ "$(logged refused)" -ge 2 ]'
+  ok "CLIENT_1 is updated by IP and password" "$(logged "my qbit: now listening on port 40001")" 1
+  ok "Proton's port is logged with the name" "$(logged 'forwarded port 40001 for my qbit')" 1
   ok "peers can reach it" "$(peer_soon 40001)" open
-  ok "a missing login is explained" "$(logged 'CLIENT_2: .*refused.*Bypass authentication')" 1
-  ok "a wrong password is explained" "$(logged 'CLIENT_4: .*refused.*CLIENT_4_PASS')" 1
-  ok "a missing client is explained" "$(logged 'CLIENT_5: no transmission')" 1
+  ok "a missing login is explained" "$(logged 'qbittorrent (8485): refused.*CLIENT_2_USER.*Bypass authentication')" 1
+  ok "a wrong password is explained" "$(logged 'deluge (8112): refused.*CLIENT_4_PASS')" 1
+  ok "a missing client is only waited for at first" "$(logged 'transmission (9999): waiting') $(logged 'transmission (9999): no answer')" "1 0"
+  wait_for 80 '[ "$(logged "transmission (9999): no answer")" = 1 ]'
+  ok "a missing client is explained after a minute" "$(logged 'transmission (9999): no answer')" 1
   ok "only the listed LAN port is open" "$(inside curl -s -m 3 http://$wan.30:80 >/dev/null; echo $?)" 28
   ;;
 killswitch)
   qbit client 8484
-  wait_for 90 '[ "$(logged "listens on port 40001")" = 1 ]'
+  wait_for 90 '[ "$(logged "listening on port 40001")" = 1 ]'
   ok "traffic exits through the VPN" "$(web)" $net.10
   ok "DNS goes through the tunnel" "$(get http://tunnel.test)" $net.10
   ok "Docker's DNS is blocked" "$(inside timeout 5 nslookup "$p-web" 127.0.0.11 >/dev/null 2>&1 && echo open || echo blocked)" blocked
@@ -151,8 +157,11 @@ killswitch)
   docker stop -t 1 "$p-server" >/dev/null
   capture; try_all; ok "no leaks with the VPN server down" "$(leaks)" 0
   ok "no connection with the VPN server down" "$(web)" ""
+  wait_for 130 '[ "$(logged "No port from Proton")" = 1 ]'
+  ok "a lost port is logged once" "$(logged 'No port from Proton')" 1
   docker start "$p-server" >/dev/null
   wait_for 60 '[ "$(web)" = $net.10 ]'; ok "recovers when the server returns" "$(web)" $net.10
+  ok "its recovery is logged" "$(wait_for 40 '[ "$(logged "working again")" = 1 ]' && echo yes)" yes
   docker exec "$p-vpn" ip link del wg0
   capture; try_all; ok "no leaks with wg0 deleted" "$(leaks)" 0
   ok "no connection with wg0 deleted" "$(web)" ""

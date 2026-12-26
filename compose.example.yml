@@ -16,6 +16,7 @@ services:
       WIREGUARD_ENDPOINT: ${WIREGUARD_ENDPOINT}
 
       CLIENT_1_TYPE: qbittorrent
+      CLIENT_1_NAME: qbittorrent
       CLIENT_1_PORT: 8484
       CLIENT_1_USER: admin
       CLIENT_1_PASS: ${QBIT_PASSWORD}

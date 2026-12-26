@@ -6,6 +6,7 @@ set -eu
 MARK=51820
 GATEWAY=10.2.0.1
 PORT_FILE=/run/forwarded_port
+PATIENCE=60   # seconds something may take to start before it's logged as a problem
 EXTRA_PORT=56789   # Proton delivers the 2nd to 5th ports here, and up
 
 log() { echo "$(date '+%F %T') $*"; }
@@ -94,21 +95,24 @@ get_port() {
 
 # Each set_<type> gives port $2 to the client at $1 (HOST:PORT), using $user,
 # $pass and $cookies. Returns 0 if it changed the port, 3 if it was already set,
-# 1 if the client didn't answer and 2 if it refused the login or the change.
+# 1 if the client didn't answer and 2 if it refused the login.
 http() { curl -sf -m 5 -b "$cookies" -c "$cookies" "$@"; }
+# For a failed http: 2 if the client refused (curl's 22), 1 if it was slow or gone
+why() { [ "$1" = 22 ] && return 2; return 1; }
 json() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
 
 set_qbittorrent() {
   curl -s -m 5 -o /dev/null "http://$1/" || return 1
   api=http://$1/api/v2
-  if ! prefs=$(http "$api/app/preferences"); then
-    [ -n "$pass" ] || return 2
-    http -o /dev/null "$api/auth/login" --data-urlencode "username=$user" --data-urlencode "password=$pass" || return 2
-    prefs=$(http "$api/app/preferences") || return 2
+  rc=0; prefs=$(http "$api/app/preferences") || rc=$?
+  if [ $rc = 22 ] && [ -n "$pass" ]; then
+    http -o /dev/null "$api/auth/login" --data-urlencode "username=$user" --data-urlencode "password=$pass" || { why $?; return; }
+    rc=0; prefs=$(http "$api/app/preferences") || rc=$?
   fi
+  [ $rc = 0 ] || { why $rc; return; }
   case $prefs in *"\"listen_port\":$2,"*) return 3 ;; esac
   http "$api/app/setPreferences" --data-urlencode \
-    "json={\"listen_port\":$2,\"current_network_interface\":\"wg0\",\"random_port\":false,\"upnp\":false}" || return 2
+    "json={\"listen_port\":$2,\"current_network_interface\":\"wg0\",\"random_port\":false,\"upnp\":false}" || why $?
 }
 
 set_transmission() {
@@ -116,10 +120,11 @@ set_transmission() {
   # The first request is always refused with the session ID to use
   headers=$(curl -s -m 5 -u "$user:$pass" -o /dev/null -D - "$url") || return 1
   id=$(echo "$headers" | tr -d '\r' | grep -i '^x-transmission-session-id:') || return 2
-  now=$(http -u "$user:$pass" -H "$id" "$url" -d '{"method":"session-get","arguments":{"fields":["peer-port"]}}') || return 2
+  now=$(http -u "$user:$pass" -H "$id" "$url" -d '{"method":"session-get","arguments":{"fields":["peer-port"]}}') || { why $?; return; }
   echo "$now" | grep -Eq "\"peer-port\": ?$2[,}]" && return 3
-  http -u "$user:$pass" -H "$id" "$url" -d "{\"method\":\"session-set\",\"arguments\":{\"peer-port\":$2,\"peer-port-random-on-start\":false,\"port-forwarding-enabled\":false}}" |
-    grep -q '"success"' || return 2
+  # Can take several seconds to answer
+  http -m 30 -u "$user:$pass" -H "$id" "$url" -d "{\"method\":\"session-set\",\"arguments\":{\"peer-port\":$2,\"peer-port-random-on-start\":false,\"port-forwarding-enabled\":false}}" |
+    grep -q '"success"' || return 1
 }
 
 deluge() { http --compressed -H 'Content-Type: application/json' "http://$1/json" -d "{\"id\":1,\"method\":\"$2\",\"params\":$3}"; }
@@ -133,11 +138,18 @@ set_deluge() {
   fi
   deluge "$1" core.get_config_value '["listen_ports"]' | grep -q "\[$2, $2\]" && return 3
   deluge "$1" core.set_config "[{\"listen_ports\":[$2,$2],\"random_port\":false,\"upnp\":false,\"natpmp\":false}]" |
-    grep -q '"error": null' || return 2
+    grep -q '"error": null' || return 1
 }
 
 # setting <n> <name>: the value of CLIENT_<n>_<name>
 setting() { printenv "CLIENT_$1_$2" || true; }
+
+# What the log calls a client: its name, or its type and port. Nothing for 0.
+label() {
+  [ "$1" != 0 ] || return 0
+  name=$(setting "$1" NAME) type=$(setting "$1" TYPE)
+  echo "${name:-${type:-qbittorrent} ($(setting "$1" PORT))}"
+}
 
 check_client() {
   type=$(setting "$1" TYPE) host=$(setting "$1" HOST) webui=$(setting "$1" PORT)
@@ -159,15 +171,21 @@ update_client() {
   [ "$last" != "refused $2" ] || [ -z "$pass" ] || return 0
   rc=0; "set_$type" "$host:$webui" "$2" || rc=$?
   case $rc in
-    0 | 3) state="ok $2" text="$type at $host:$webui now listens on port $2" ;;
-    1) state=down text="no $type at $host:$webui. Is it running, with its network set to this container? Retrying" delay=10 ;;
-    *) state="refused $2" text="$type at $host:$webui refused the login or the change. "
+    0 | 3) state="ok $2" text="now listening on port $2" ;;
+    1) delay=10 now=$(date +%s)
+      case $last in
+        down) state=down ;;
+        "waiting "*) state=$last
+          [ $((now - ${last#* })) -lt $PATIENCE ] || state=down text="no answer from $type at $host:$webui. Is it running, with its network set to this container? Still trying" ;;
+        *) state="waiting $now" text="waiting for it to start" ;;
+      esac ;;
+    *) state="refused $2" text="refused the login. "
       if [ -n "$pass" ]; then text="${text}Check CLIENT_$1_USER and CLIENT_$1_PASS, then restart this container"
       elif [ "$type" = qbittorrent ]; then text="${text}Set CLIENT_$1_USER and CLIENT_$1_PASS, or turn on \"Bypass authentication for clients on localhost\""
       else text="${text}Set CLIENT_$1_PASS"; fi ;;
   esac
   eval "state_$1=\$state"
-  [ "$state" = "$last" ] || log "CLIENT_$1: $text"
+  [ "$state" = "$last" ] || log "$(label "$1"): $text"
 }
 
 # Let the forwarded ports in, and redirect the 2nd to 5th to their client.
@@ -209,19 +227,24 @@ clients=${clients:-0}   # still ask for one port
 while :; do
   delay=45 slot=0 changed='' got=''
   for n in $clients; do
-    eval "old=\${port_$n:-} was_failed=\${failed_$n:-}"
+    # since: when this port stopped working. warned: that it was logged
+    who=$(label "$n")
+    eval "old=\${port_$n:-} since=\${since_$n:-} warned=\${warned_$n:-}"
     if new=$(get_port $slot "$old"); then
-      eval "failed_$n=''"
+      eval "since_$n='' warned_$n=''"
       if [ "$new" != "$old" ]; then
         eval "port_$n=\$new"; changed=1
-        log "Proton forwarded port $new$([ "$n" = 0 ] || echo " for CLIENT_$n")"
-      elif [ -n "$was_failed" ]; then log "Port $new is working again"; fi
+        log "Proton forwarded port $new${who:+ for $who}"
+      elif [ -n "$warned" ]; then log "Port $new is working again"; fi
       got="$got $new"
     else
-      eval "failed_$n=1"; delay=5
-      if [ -n "$was_failed" ]; then :
-      elif [ $slot = 0 ]; then log "No port from Proton. Check the keys and endpoint, and that the server is P2P with NAT-PMP on. Retrying"
-      else log "No port from Proton for CLIENT_$n. Retrying"; fi
+      delay=5 now=$(date +%s)
+      [ -n "$since" ] || eval "since_$n=$now"
+      if [ -z "$warned" ] && [ $((now - ${since:-$now})) -ge $PATIENCE ]; then
+        eval "warned_$n=1"
+        if [ $slot = 0 ]; then log "No port from Proton. Check the keys and endpoint, and that the server is P2P with NAT-PMP on. Still trying"
+        else log "No port from Proton for $who. Still trying"; fi
+      elif [ -z "$since$old" ]; then log "Waiting for a port from Proton${who:+ for $who}"; fi
       [ $slot != 0 ] || break   # no first port means no tunnel
     fi
     slot=$((slot + 1))
