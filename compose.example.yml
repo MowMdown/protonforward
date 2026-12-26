@@ -1,0 +1,35 @@
+services:
+  protonforward:
+    image: ghcr.io/mowmdown/protonforward:latest
+    container_name: protonforward
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      net.ipv4.conf.all.src_valid_mark: 1
+    ports:
+      - "8484:8484/tcp"     # qBittorrent WebUI
+    environment:
+      TZ: America/New_York
+      WIREGUARD_PRIVATE_KEY: ${WIREGUARD_PRIVATE_KEY}
+      WIREGUARD_PUBLIC_KEY: ${WIREGUARD_PUBLIC_KEY}
+      WIREGUARD_ENDPOINT: ${WIREGUARD_ENDPOINT}
+
+      CLIENT_1_TYPE: qbittorrent
+      CLIENT_1_PORT: 8484
+      CLIENT_1_USER: admin
+      CLIENT_1_PASS: ${QBIT_PASSWORD}
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent
+    container_name: qbittorrent
+    restart: unless-stopped
+    network_mode: "service:protonforward"
+    depends_on:
+      protonforward:
+        condition: service_healthy
+    volumes:
+      - ./qbittorrent:/config
+      - ./downloads:/downloads
+    environment:
+      WEBUI_PORT: 8484

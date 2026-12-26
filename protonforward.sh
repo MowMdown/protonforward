@@ -1,0 +1,238 @@
+#!/bin/sh
+# shellcheck disable=SC2154,SC2086  # variables set by eval, and lists split on purpose
+# ProtonVPN WireGuard tunnel with a kill switch and automatic port forwarding.
+set -eu
+
+MARK=51820
+GATEWAY=10.2.0.1
+PORT_FILE=/run/forwarded_port
+EXTRA_PORT=56789   # Proton delivers the 2nd to 5th ports here, and up
+
+log() { echo "$(date '+%F %T') $*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
+
+# Kill switch. Loaded before anything else and never removed.
+# New connections can only leave through wg0. eth0 carries the encrypted
+# tunnel, replies to connections that came in on it (the WebUI), and the WebUIs
+# named in CLIENT_n_HOST.
+load_firewall() {
+  nft -f - <<EOF
+table inet protonforward
+delete table inet protonforward
+table inet protonforward {
+  set forwarded { type inet_service; }
+  map redirects { type inet_service : inet_service; }
+  set clients { type ipv4_addr . inet_service; }
+  chain prerouting {
+    type filter hook prerouting priority mangle;
+    iifname != { "lo", "wg0" } ct state new ct mark set $MARK
+    ct mark $MARK meta mark set $MARK
+  }
+  chain deliver {
+    type nat hook prerouting priority dstnat;
+    iifname "wg0" meta l4proto { tcp, udp } redirect to :th dport map @redirects
+  }
+  chain reroute {
+    type route hook output priority mangle;
+    ip daddr . tcp dport @clients meta mark set $MARK
+    ct mark $MARK meta mark set $MARK
+    meta mark $MARK ct mark set $MARK
+  }
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+    iifname "wg0" meta l4proto { tcp, udp } th dport @forwarded accept
+    iifname != "wg0" accept
+  }
+  chain forward { type filter hook forward priority filter; policy drop; }
+  chain output {
+    type filter hook output priority filter; policy drop;
+    ip daddr 127.0.0.11 drop comment "Docker DNS would bypass the tunnel"
+    oifname { "lo", "wg0" } accept
+    ct direction reply ct mark $MARK accept
+    ip daddr . tcp dport @clients accept
+    $1
+  }
+}
+EOF
+}
+
+start_tunnel() {
+  ip link del wg0 2>/dev/null || true
+  ip link add wg0 type wireguard || die "can't create wg0: the host needs WireGuard and the container needs NET_ADMIN"
+  printf '%s\n' "$WIREGUARD_PRIVATE_KEY" | wg set wg0 fwmark $MARK private-key /dev/stdin \
+    peer "$WIREGUARD_PUBLIC_KEY" endpoint "$WIREGUARD_ENDPOINT" \
+    allowed-ips 0.0.0.0/0 persistent-keepalive 25 || die "WireGuard rejected the keys or endpoint"
+  ip address add 10.2.0.2/32 dev wg0
+  ip link set wg0 mtu 1420 up
+  ip route replace $GATEWAY dev wg0
+  ip route replace default dev wg0 table $MARK
+  # Everything uses the tunnel except local subnets, which must stay on eth0
+  # for ARP to work. The kill switch still blocks new connections to them.
+  while ip rule del priority 100 2>/dev/null; do :; done
+  while ip rule del priority 101 2>/dev/null; do :; done
+  ip rule add priority 100 table main suppress_prefixlength 0
+  ip rule add priority 101 not fwmark $MARK table $MARK
+  echo "nameserver $GATEWAY" > /etc/resolv.conf
+}
+
+# Ask Proton for a port, or renew it. Prints the port.
+#   request_port <udp|tcp> <public port wanted> <port it is delivered to>
+request_port() {
+  { timeout 10 natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60 |
+    sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p'; } 2>/dev/null
+}
+
+# get_port <slot> <current port>. Only the first can be delivered to its own
+# number (0 -> 1). The others arrive on EXTRA_PORT and up, and are redirected.
+get_port() {
+  if [ "$1" = 0 ]; then set -- 1 0; else set -- "${2:-0}" $((EXTRA_PORT + $1 - 1)); fi
+  udp=$(request_port udp "$1" "$2")
+  [ -n "$udp" ] && [ "$udp" = "$(request_port tcp "$1" "$2")" ] && echo "$udp"
+}
+
+# Each set_<type> gives port $2 to the client at $1 (HOST:PORT), using $user,
+# $pass and $cookies. Returns 0 if it changed the port, 3 if it was already set,
+# 1 if the client didn't answer and 2 if it refused the login or the change.
+http() { curl -sf -m 5 -b "$cookies" -c "$cookies" "$@"; }
+json() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
+
+set_qbittorrent() {
+  curl -s -m 5 -o /dev/null "http://$1/" || return 1
+  api=http://$1/api/v2
+  if ! prefs=$(http "$api/app/preferences"); then
+    [ -n "$pass" ] || return 2
+    http -o /dev/null "$api/auth/login" --data-urlencode "username=$user" --data-urlencode "password=$pass" || return 2
+    prefs=$(http "$api/app/preferences") || return 2
+  fi
+  case $prefs in *"\"listen_port\":$2,"*) return 3 ;; esac
+  http "$api/app/setPreferences" --data-urlencode \
+    "json={\"listen_port\":$2,\"current_network_interface\":\"wg0\",\"random_port\":false,\"upnp\":false}" || return 2
+}
+
+set_transmission() {
+  url=http://$1/transmission/rpc
+  # The first request is always refused with the session ID to use
+  headers=$(curl -s -m 5 -u "$user:$pass" -o /dev/null -D - "$url") || return 1
+  id=$(echo "$headers" | tr -d '\r' | grep -i '^x-transmission-session-id:') || return 2
+  now=$(http -u "$user:$pass" -H "$id" "$url" -d '{"method":"session-get","arguments":{"fields":["peer-port"]}}') || return 2
+  echo "$now" | grep -Eq "\"peer-port\": ?$2[,}]" && return 3
+  http -u "$user:$pass" -H "$id" "$url" -d "{\"method\":\"session-set\",\"arguments\":{\"peer-port\":$2,\"peer-port-random-on-start\":false,\"port-forwarding-enabled\":false}}" |
+    grep -q '"success"' || return 2
+}
+
+deluge() { http --compressed -H 'Content-Type: application/json' "http://$1/json" -d "{\"id\":1,\"method\":\"$2\",\"params\":$3}"; }
+
+set_deluge() {
+  login=$(deluge "$1" auth.login "[\"$(json "${pass:-deluge}")\"]") || return 1
+  echo "$login" | grep -q '"result": true' || return 2
+  if ! deluge "$1" web.connected '[]' | grep -q '"result": true'; then
+    id=$(deluge "$1" web.get_hosts '[]' | sed -n 's/.*"result": \[\["\([^"]*\)".*/\1/p')
+    [ -n "$id" ] && deluge "$1" web.connect "[\"$id\"]" >/dev/null || return 1
+  fi
+  deluge "$1" core.get_config_value '["listen_ports"]' | grep -q "\[$2, $2\]" && return 3
+  deluge "$1" core.set_config "[{\"listen_ports\":[$2,$2],\"random_port\":false,\"upnp\":false,\"natpmp\":false}]" |
+    grep -q '"error": null' || return 2
+}
+
+# setting <n> <name>: the value of CLIENT_<n>_<name>
+setting() { printenv "CLIENT_$1_$2" || true; }
+
+check_client() {
+  type=$(setting "$1" TYPE) host=$(setting "$1" HOST) webui=$(setting "$1" PORT)
+  case ${type:-qbittorrent} in qbittorrent | transmission | deluge) ;; *) die "CLIENT_$1_TYPE must be qbittorrent, transmission or deluge" ;; esac
+  echo "$webui" | grep -Eq '^[0-9]{1,5}$' || die "CLIENT_$1_PORT must be the client's WebUI port"
+  case ${host:=127.0.0.1} in 127.0.0.1 | localhost) return 0 ;; esac
+  echo "$host" | grep -Eq '^(10(\.[0-9]{1,3}){3}|192\.168(\.[0-9]{1,3}){2}|172\.(1[6-9]|2[0-9]|3[01])(\.[0-9]{1,3}){2})$' ||
+    die "CLIENT_$1_HOST must be 127.0.0.1 or a private IP, such as 10.0.0.2"
+  nft add element inet protonforward clients "{ $host . $webui }" || die "CLIENT_$1_HOST or CLIENT_$1_PORT isn't valid"
+}
+
+# update_client <n> <port>: send the port, and log only when something changes.
+update_client() {
+  type=$(setting "$1" TYPE) host=$(setting "$1" HOST) webui=$(setting "$1" PORT)
+  type=${type:-qbittorrent} host=${host:-127.0.0.1}
+  user=$(setting "$1" USER) pass=$(setting "$1" PASS) cookies=/run/client_$1
+  eval "last=\${state_$1:-}"
+  # Clients ban an address after a few wrong passwords, so try each only once
+  [ "$last" != "refused $2" ] || [ -z "$pass" ] || return 0
+  rc=0; "set_$type" "$host:$webui" "$2" || rc=$?
+  case $rc in
+    0 | 3) state="ok $2" text="$type at $host:$webui now listens on port $2" ;;
+    1) state=down text="no $type at $host:$webui. Is it running, with its network set to this container? Retrying" delay=10 ;;
+    *) state="refused $2" text="$type at $host:$webui refused the login or the change. "
+      if [ -n "$pass" ]; then text="${text}Check CLIENT_$1_USER and CLIENT_$1_PASS, then restart this container"
+      elif [ "$type" = qbittorrent ]; then text="${text}Set CLIENT_$1_USER and CLIENT_$1_PASS, or turn on \"Bypass authentication for clients on localhost\""
+      else text="${text}Set CLIENT_$1_PASS"; fi ;;
+  esac
+  eval "state_$1=\$state"
+  [ "$state" = "$last" ] || log "CLIENT_$1: $text"
+}
+
+# Let the forwarded ports in, and redirect the 2nd to 5th to their client.
+update_firewall() {
+  {
+    echo "flush set inet protonforward forwarded; flush map inet protonforward redirects"
+    slot=0
+    for n in $clients; do
+      eval "p=\${port_$n:-}"
+      if [ -n "$p" ]; then
+        echo "add element inet protonforward forwarded { $p }"
+        [ $slot = 0 ] || echo "add element inet protonforward redirects { $((EXTRA_PORT + slot - 1)) : $p }"
+      fi
+      slot=$((slot + 1))
+    done
+  } | nft -f -
+}
+
+rm -f "$PORT_FILE"
+load_firewall ""
+trap 'exit 0' TERM INT
+
+: "${WIREGUARD_PRIVATE_KEY:?is required}" "${WIREGUARD_PUBLIC_KEY:?is required}" "${WIREGUARD_ENDPOINT:?is required}"
+echo "$WIREGUARD_ENDPOINT" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$' ||
+  die "WIREGUARD_ENDPOINT must be an IP and port, such as 203.0.113.5:51820"
+
+load_firewall "ip daddr ${WIREGUARD_ENDPOINT%:*} udp dport ${WIREGUARD_ENDPOINT#*:} meta mark $MARK accept"
+clients=''
+for n in 1 2 3 4 5; do
+  [ -n "$(setting $n PORT)" ] || continue
+  check_client $n
+  clients="$clients $n"
+done
+start_tunnel
+log "Tunnel started to $WIREGUARD_ENDPOINT, kill switch on"
+[ -n "$clients" ] || log "No CLIENT_n_PORT is set, so the port is only written to $PORT_FILE"
+clients=${clients:-0}   # still ask for one port
+
+while :; do
+  delay=45 slot=0 changed='' got=''
+  for n in $clients; do
+    eval "old=\${port_$n:-} was_failed=\${failed_$n:-}"
+    if new=$(get_port $slot "$old"); then
+      eval "failed_$n=''"
+      if [ "$new" != "$old" ]; then
+        eval "port_$n=\$new"; changed=1
+        log "Proton forwarded port $new$([ "$n" = 0 ] || echo " for CLIENT_$n")"
+      elif [ -n "$was_failed" ]; then log "Port $new is working again"; fi
+      got="$got $new"
+    else
+      eval "failed_$n=1"; delay=5
+      if [ -n "$was_failed" ]; then :
+      elif [ $slot = 0 ]; then log "No port from Proton. Check the keys and endpoint, and that the server is P2P with NAT-PMP on. Retrying"
+      else log "No port from Proton for CLIENT_$n. Retrying"; fi
+      [ $slot != 0 ] || break   # no first port means no tunnel
+    fi
+    slot=$((slot + 1))
+  done
+  [ -z "$changed" ] || update_firewall
+  if [ -n "$got" ]; then
+    printf '%s\n' $got > "$PORT_FILE"
+    for n in $clients; do
+      eval "p=\${port_$n:-}"
+      [ "$n" = 0 ] || [ -z "$p" ] || update_client "$n" "$p"
+    done
+  fi
+  sleep $delay & wait $!
+done

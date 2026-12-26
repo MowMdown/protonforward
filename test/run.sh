@@ -1,0 +1,167 @@
+#!/bin/bash
+# Runs protonforward and real torrent clients against a fake Proton server.
+# Needs Docker with WireGuard in its kernel.
+#   test/run.sh             every suite, side by side
+#   test/run.sh killswitch  just that one
+cd "$(dirname "$0")/.." || exit 1
+suites=(clients remote killswitch)
+
+if [ $# = 0 ]; then
+  docker build -q -t protonforward:test . >/dev/null || exit 1
+  docker build -q -t pft-tools - >/dev/null <<'D' || exit 1
+FROM alpine:3.22
+RUN apk add --no-cache python3 iproute2 nftables wireguard-tools-wg dnsmasq curl tcpdump socat
+D
+  out=$(mktemp -d); pids=()
+  for s in "${suites[@]}"; do "$0" "$s" >"$out/$s" 2>&1 & pids+=($!); done
+  bad=0
+  for i in "${!suites[@]}"; do wait "${pids[$i]}" || bad=1; echo "== ${suites[$i]}"; cat "$out/${suites[$i]}"; done
+  rm -rf "$out"; [ $bad = 0 ] && echo "All passed" || echo "SOME TESTS FAILED"
+  exit $bad
+fi
+
+suite=$1; n=
+for i in "${!suites[@]}"; do [ "${suites[$i]}" = "$suite" ] && n=$i; done
+[ -n "$n" ] || { echo "suites: ${suites[*]}"; exit 2; }
+p=pft-$suite wan=10.99.$n net=10.98.$n fails=0
+tmp=$(mktemp -d)
+clean() {
+  docker rm -fv "$p"-{client,client2,client3,client4,client5,cap,vpn,server,web,lan} >/dev/null 2>&1
+  docker network rm "$p-wan" "$p-net" >/dev/null 2>&1; rm -rf "$tmp"
+}
+trap clean EXIT
+ok() { if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1 (wanted '$3', got '$2')"; fails=$((fails+1)); fi; }
+wait_for() { local end=$((SECONDS+$1)); while [ $SECONDS -lt $end ]; do eval "$2" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+
+# wan: where the tunnel runs. net: the "internet", reachable only through the server.
+docker network create --subnet $wan.0/24 "$p-wan" >/dev/null || exit 1
+docker network create --subnet $net.0/24 "$p-net" >/dev/null || exit 1
+gen() { docker run --rm pft-tools sh -c 'k=$(wg genkey); echo "$k $(echo "$k" | wg pubkey)"'; }
+read -r spriv spub <<<"$(gen)"; read -r cpriv cpub <<<"$(gen)"
+
+# "Website" that answers with the IP it sees
+docker run -d --name "$p-web" --network "$p-net" --ip $net.20 pft-tools python3 -c '
+from http.server import *
+class H(BaseHTTPRequestHandler):
+    def do_GET(s): s.send_response(200); s.end_headers(); s.wfile.write(s.client_address[0].encode())
+HTTPServer(("",80),H).serve_forever()' >/dev/null
+docker run -d --name "$p-lan" --network "$p-wan" --ip $wan.30 --cap-add NET_ADMIN pft-tools sleep infinity >/dev/null
+docker create --name "$p-server" --network "$p-wan" --ip $wan.10 --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 \
+  -v "$PWD/test/server.py:/server.py:ro" pft-tools sh -c "
+  echo 40001 > /tmp/port; echo '$spriv' > /tmp/k
+  ip link add wg0 type wireguard; wg set wg0 listen-port 51820 private-key /tmp/k peer '$cpub' allowed-ips 10.2.0.2/32
+  ip addr add 10.2.0.1/24 dev wg0; ip link set wg0 up
+  nft 'table ip n { chain p { type nat hook postrouting priority 100; iifname wg0 masquerade; }; }'
+  dnsmasq --no-resolv --listen-address=10.2.0.1 --bind-interfaces --address=/tunnel.test/$net.20
+  exec python3 /server.py" >/dev/null
+docker network connect --ip $net.10 "$p-net" "$p-server"
+docker start "$p-server" >/dev/null
+
+case $suite in
+  clients) opts=(-e CLIENT_1_TYPE=qbittorrent -e CLIENT_1_PORT=8484 -e CLIENT_2_PORT=8485
+    -e CLIENT_3_TYPE=transmission -e CLIENT_3_PORT=9091 -e CLIENT_3_USER=me -e 'CLIENT_3_PASS=se"cr$et'
+    -e CLIENT_4_TYPE=deluge -e CLIENT_4_PORT=8112 -e CLIENT_5_PORT=8486) ;;
+  remote) opts=(-e "CLIENT_1_HOST=$wan.30" -e CLIENT_1_PORT=8484 -e CLIENT_1_USER=admin -e CLIENT_1_PASS=adminadmin
+    -e CLIENT_2_PORT=8485 -e CLIENT_4_TYPE=deluge -e CLIENT_4_PORT=8112 -e CLIENT_4_PASS=wrong
+    -e CLIENT_5_TYPE=transmission -e CLIENT_5_PORT=9999) ;;
+  killswitch) opts=(-e CLIENT_1_PORT=8484) ;;
+esac
+# rp_filter=1 is the strictest host setting
+vip=$wan.40
+docker run -d --name "$p-vpn" --network "$p-wan" --ip $vip --cap-add NET_ADMIN -p 127.0.0.1::8484 \
+  --sysctl net.ipv4.conf.all.src_valid_mark=1 --sysctl net.ipv4.conf.all.rp_filter=1 \
+  -e WIREGUARD_PRIVATE_KEY="$cpriv" -e WIREGUARD_PUBLIC_KEY="$spub" -e WIREGUARD_ENDPOINT=$wan.10:51820 \
+  "${opts[@]}" protonforward:test >/dev/null
+sleep 2
+[ "$(docker inspect -f '{{.State.Running}}' "$p-vpn")" = true ] || { echo "FAIL  protonforward didn't start"; docker logs "$p-vpn" 2>&1 | tail; exit 1; }
+client() { local c=$1; shift; docker run -d --name "$p-$c" --network "container:$p-vpn" "$@" >/dev/null; }
+qbit() { # name, WebUI port, WebUI setting
+  mkdir -p "$tmp/$1/qBittorrent"
+  printf '[LegalNotice]\nAccepted=true\n\n[Preferences]\nWebUI\\%s\n' "${3:-LocalHostAuth=false}" > "$tmp/$1/qBittorrent/qBittorrent.conf"
+  client "$1" -e WEBUI_PORT="$2" -v "$tmp/$1:/config" lscr.io/linuxserver/qbittorrent
+}
+
+inside() { docker run --rm --network "container:$p-vpn" pft-tools "$@"; }
+get() { inside curl -s -m 5 "$@"; }
+web() { get http://$net.20; }
+prefs() { get "http://127.0.0.1:$1/api/v2/app/preferences"; }
+qport() { prefs "$1" | grep -o '"listen_port":[0-9]*' | cut -d: -f2; }
+peer() { docker exec "$p-server" python3 -c "import socket;socket.create_connection(('10.2.0.2',$1),3)" 2>/dev/null && echo open || echo closed; }
+peer_soon() { wait_for 15 "[ \$(peer $1) = open ]" && echo open || echo closed; }
+logged() { docker logs "$p-vpn" 2>&1 | grep -c "$1"; }
+set_port() { docker exec "$p-server" sh -c "echo $1 > /tmp/port"; }
+
+# Leaks: anything leaving eth0 that isn't the encrypted tunnel
+capture() {
+  docker run -d --name "$p-cap" --network "container:$p-vpn" --cap-add NET_RAW --cap-add NET_ADMIN pft-tools \
+    tcpdump -lnni eth0 "src host $vip and not arp and not (udp and dst host $wan.10 and dst port 51820)" >/dev/null
+  wait_for 10 "docker logs $p-cap 2>&1 | grep -q 'listening on'"
+}
+leaks() { docker logs "$p-cap" 2>/dev/null | grep -c .; docker rm -f "$p-cap" >/dev/null; }
+try_all() { inside sh -c "curl -s -m 3 http://$net.20; curl -s -m 3 http://1.1.1.1; curl -s -m 3 http://$wan.30; nslookup example.com 1.1.1.1; ping -c1 -W1 1.1.1.1" >/dev/null 2>&1; }
+
+case $suite in
+clients)
+  qbit client 8484; qbit client2 8485; qbit client5 8486
+  client client3 -e USER=me -e 'PASS=se"cr$et' lscr.io/linuxserver/transmission
+  client client4 lscr.io/linuxserver/deluge
+  wait_for 90 '[ "$(logged "now listens on port 4[01]00")" = 5 ]'
+  ok "each qBittorrent gets its own port" "$(qport 8484) $(qport 8485) $(qport 8486)" "40001 41001 41004"
+  ok "qBittorrent is bound to wg0" "$(prefs 8484 | grep -o '"current_network_interface":"[^"]*"')" '"current_network_interface":"wg0"'
+  ok "peers reach CLIENT_1 (qbittorrent)" "$(peer_soon 40001)" open
+  ok "peers reach CLIENT_2 (qbittorrent)" "$(peer_soon 56789)" open
+  ok "peers reach CLIENT_3 (transmission)" "$(peer_soon 56790)" open
+  ok "peers reach CLIENT_4 (deluge)" "$(peer_soon 56791)" open
+  ok "peers reach CLIENT_5 (qbittorrent)" "$(peer_soon 56792)" open
+  ok "WebUI is not reachable from the VPN" "$(peer 8484)" closed
+  ok "WebUI opens through the published port" "$(curl -s -m 5 -H 'Host: 127.0.0.1:8484' -o /dev/null -w '%{http_code}' "http://$(docker port "$p-vpn" 8484)")" 200
+  ok "WebUI opens from another container" "$(docker exec "$p-lan" curl -s -m 5 -o /dev/null -w '%{http_code}' http://$vip:8484)" 200
+  # A PC on another subnet, behind the container's gateway
+  docker exec "$p-lan" ip addr add 172.31.99.1/32 dev lo
+  docker exec "$p-vpn" ip route replace default via $wan.30 dev eth0
+  ok "WebUI opens from another subnet" "$(docker exec "$p-lan" curl -s -m 5 --interface 172.31.99.1 -o /dev/null -w '%{http_code}' http://$vip:8484)" 200
+  set_port 40101
+  wait_for 80 '[ "$(logged "now listens on port 4[01]10")" = 5 ]'
+  ok "port changes reach every qBittorrent" "$(qport 8484) $(qport 8485) $(qport 8486)" "40101 41101 41104"
+  for i in 40101 56789 56790 56791 56792; do ok "peers can still connect ($i)" "$(peer_soon $i)" open; done
+  ok "old port is closed" "$(peer 40001)" closed
+  ;;
+remote)
+  # CLIENT_1 by IP and password: lan passes the port on, as a published port does.
+  # CLIENT_2 has no login set, CLIENT_4 the wrong password, CLIENT_5 isn't there.
+  hash='Password_PBKDF2="@ByteArray(ARQ77eY1NUZaQsuDHbIMCA==:0WMRkYTUWVT9wVvdDtHAjU9b3b7uB8NR1Gur2hmQCvCDpm39Q+PsJRJPaCU51dEiz+dTzh8qbPsL8WkFljQYFQ==)"'
+  docker exec -d "$p-lan" socat TCP-LISTEN:8484,fork,reuseaddr TCP:$vip:8484
+  qbit client 8484 "$hash"; qbit client2 8485 "$hash"; client client4 lscr.io/linuxserver/deluge
+  wait_for 90 '[ "$(logged "CLIENT_1: .* now listens")" = 1 ] && [ "$(logged refused)" -ge 2 ]'
+  ok "CLIENT_1 is updated by IP and password" "$(logged "CLIENT_1: qbittorrent at $wan.30:8484 now listens on port 40001")" 1
+  ok "peers can reach it" "$(peer_soon 40001)" open
+  ok "a missing login is explained" "$(logged 'CLIENT_2: .*refused.*Bypass authentication')" 1
+  ok "a wrong password is explained" "$(logged 'CLIENT_4: .*refused.*CLIENT_4_PASS')" 1
+  ok "a missing client is explained" "$(logged 'CLIENT_5: no transmission')" 1
+  ok "only the listed LAN port is open" "$(inside curl -s -m 3 http://$wan.30:80 >/dev/null; echo $?)" 28
+  ;;
+killswitch)
+  qbit client 8484
+  wait_for 90 '[ "$(logged "listens on port 40001")" = 1 ]'
+  ok "traffic exits through the VPN" "$(web)" $net.10
+  ok "DNS goes through the tunnel" "$(get http://tunnel.test)" $net.10
+  ok "Docker's DNS is blocked" "$(inside timeout 5 nslookup "$p-web" 127.0.0.11 >/dev/null 2>&1 && echo open || echo blocked)" blocked
+  ok "healthcheck passes" "$(wait_for 30 "[ \$(docker inspect -f '{{.State.Health.Status}}' $p-vpn) = healthy ]" && echo yes)" yes
+  capture; try_all; ok "no leaks with the VPN up" "$(leaks)" 0
+  docker stop -t 1 "$p-server" >/dev/null
+  capture; try_all; ok "no leaks with the VPN server down" "$(leaks)" 0
+  ok "no connection with the VPN server down" "$(web)" ""
+  docker start "$p-server" >/dev/null
+  wait_for 60 '[ "$(web)" = $net.10 ]'; ok "recovers when the server returns" "$(web)" $net.10
+  docker exec "$p-vpn" ip link del wg0
+  capture; try_all; ok "no leaks with wg0 deleted" "$(leaks)" 0
+  ok "no connection with wg0 deleted" "$(web)" ""
+  docker restart -t 2 "$p-vpn" >/dev/null; docker restart -t 2 "$p-client" >/dev/null
+  wait_for 60 '[ "$(web)" = $net.10 ]'; ok "works after a restart" "$(web)" $net.10
+  # The capture itself must be able to see a leak
+  docker exec "$p-vpn" nft flush ruleset; docker exec "$p-vpn" ip link del wg0
+  capture; try_all; ok "the leak check catches a real leak" "$([ "$(leaks)" -gt 0 ] && echo yes)" yes
+  ;;
+esac
+[ $fails = 0 ] || { echo "--- log"; docker logs "$p-vpn" 2>&1 | tail -15; }
+exit $fails

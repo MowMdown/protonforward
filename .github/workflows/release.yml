@@ -1,0 +1,30 @@
+# Builds and publishes the image when a v* tag is pushed or released.
+#   v1.0.0      -> :v1.0.0 and :latest
+#   v1.0.0-dev  -> :v1.0.0-dev and :testing
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+  packages: write
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ghcr.io/mowmdown/protonforward:${{ contains(github.ref_name, '-') && 'testing' || 'latest' }}
+            ghcr.io/mowmdown/protonforward:${{ github.ref_name }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
