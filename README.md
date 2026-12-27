@@ -2,39 +2,101 @@
 
 A small ProtonVPN container for torrent clients: a WireGuard tunnel, a kill
 switch, and Proton's forwarded port sent to your client whenever it changes.
+Works with qBittorrent, Transmission and Deluge. Needs a paid Proton plan.
 
-## Setup
+Using Docker Compose? Read steps 1 and 3 here, then go to
+[Docker Compose](#docker-compose).
 
-1. At account.protonvpn.com, go to **Downloads → WireGuard configuration**. Turn
-   on **NAT-PMP (Port Forwarding)**, choose a P2P server, and create the config.
-2. Put the downloaded `.conf` file in the folder mounted at `/config`. Any name
-   works, but keep only one there. Or set these variables from it instead:
+## Unraid setup
 
-   | Config file | Variable |
-   |---|---|
-   | `PrivateKey` | `WIREGUARD_PRIVATE_KEY` |
-   | `PublicKey` | `WIREGUARD_PUBLIC_KEY` |
-   | `Endpoint` | `WIREGUARD_ENDPOINT` |
+### 1. Get a Proton config
 
-   If both are there, the file is used.
+At account.protonvpn.com, go to **Downloads → WireGuard configuration**. Turn on
+**NAT-PMP (Port Forwarding)**, choose a P2P server, and download the `.conf`
+file. Use it only for protonforward: two connections sharing one config
+disconnect each other.
 
-3. Start it with your torrent client on its network. See
-   [compose.example.yml](compose.example.yml).
+### 2. Install protonforward
 
-The host's kernel needs WireGuard, which Unraid and current Linux distros have.
+1. Put the `.conf` file in `/mnt/user/appdata/protonforward`. Any name works, but
+   keep only one there.
+2. Add the container from the
+   [protonforward template](https://github.com/mowmdown/unraid-plugins/blob/main/templates/protonforward.xml).
+3. Set **Client 1 type**, and set **Client 1 WebUI port** to the port your
+   torrent client's WebUI uses.
+4. Set both sides of **Publish client 1 WebUI** to that same port.
+5. Enter the client's WebUI username and password, then click **Apply**.
 
-## Torrent clients
+### 3. Put your torrent client on the VPN
 
-Up to five, numbered `CLIENT_1_` to `CLIENT_5_`. Each gets its own Proton port.
+1. Edit the torrent container and set its network to the protonforward
+   container.
+2. Remove its own WebUI port mapping. protonforward publishes that port now.
+3. Apply, then open the WebUI at your server's IP and the same port as before.
 
-| Variable | Default | |
-|---|---|---|
-| `CLIENT_1_TYPE` | `qbittorrent` | `qbittorrent`, `transmission` or `deluge` |
-| `CLIENT_1_NAME` | type and port | What the log calls it, such as the container's name |
-| `CLIENT_1_HOST` | `127.0.0.1` | Or a private IP, such as your server's |
-| `CLIENT_1_PORT` | none | **WebUI** port, not the torrent port |
-| `CLIENT_1_USER` | none | qBittorrent and Transmission |
-| `CLIENT_1_PASS` | none | Deluge's default is `deluge` |
+protonforward's log should say your client is `now listening on port ...`.
+
+**A client that isn't on protonforward's network is not on the VPN**, whatever
+its settings here say.
+
+If you update or recreate protonforward, restart or recreate the torrent client
+too.
+
+## More torrent clients
+
+You can add up to five, and each gets its own Proton port. In the template,
+clients 2 to 5 are under the advanced settings.
+
+- Give each client a different WebUI port, set in the client itself.
+- Add a port to protonforward for each one: **Add another Path, Port, Variable →
+  Port**.
+
+Other containers can use the VPN too, with no limit. Put them on protonforward's
+network. They need no client settings.
+
+## Status page
+
+Shows the tunnel, the VPN IP, and each client's port, speed and traffic. It's off
+by default. To turn it on in Unraid, edit protonforward and use **Add another
+Path, Port, Variable** twice:
+
+| Type | Setting |
+|---|---|
+| Variable | Key `STATUS_PORT`, value `8000` |
+| Port | Container port `8000`, host port `8000` |
+
+Then open `http://<server IP>:8000`. Use a port that no client's WebUI uses. The
+page is read-only and has no password, so anyone on your network can open it.
+
+## If something isn't working
+
+- **Login refused:** fix the username or password, then restart protonforward. It
+  tries a wrong password only once, so the client doesn't ban it.
+- **qBittorrent without a login:** leave the host as `127.0.0.1`, and turn on
+  **Options → WebUI → Bypass authentication for clients on localhost**.
+- **Deluge:** it only has a password. The default is `deluge`.
+- **No port from Proton:** check that the config was made with NAT-PMP on and a
+  P2P server.
+- **Different UDP and TCP ports:** protonforward waits 65 seconds for Proton to
+  release both, then asks again.
+
+## Kill switch
+
+New connections can only leave through the tunnel. If it goes down, they stop.
+The only other traffic allowed out is the encrypted tunnel itself, replies to
+connections that came in, such as you opening the WebUI, and the exact private
+IP and port of each client you list. This also means:
+
+- The client can't start connections to your LAN or other containers. They can
+  still connect to it, at protonforward's address and the WebUI port.
+- DNS only uses Proton's server. IPv6 is blocked.
+
+## Docker Compose
+
+Start from [compose.example.yml](compose.example.yml). The host's kernel needs
+WireGuard, which current Linux distros have. Each torrent client needs
+`network_mode: "service:protonforward"`, with its WebUI port published on
+protonforward.
 
 ```yaml
       CLIENT_1_TYPE: qbittorrent
@@ -48,33 +110,33 @@ Up to five, numbered `CLIENT_1_` to `CLIENT_5_`. Each gets its own Proton port.
       CLIENT_2_PASS: ${DELUGE_PASSWORD}
 ```
 
-- **Every client must use this container's network**
-  (`network_mode: "service:protonforward"`), whatever `HOST` is set to. One that
-  doesn't is not on the VPN.
-- **Give each client its own WebUI port**, and publish it on protonforward, not
-  on the client.
-- **qBittorrent needs no login** on `127.0.0.1` if you turn on **Options → WebUI
-  → Bypass authentication for clients on localhost**.
-- A refused password is tried once, so the client doesn't ban protonforward. Fix
-  it and restart.
-- The ports are also in `/run/forwarded_port`, one per line.
+## All settings
 
-Other containers can use the VPN too, with no limit. They need no `CLIENT_`
-settings.
+The Unraid template has all of these except `STATUS_PORT`.
 
-## Kill switch
+| Variable | Default | |
+|---|---|---|
+| `CLIENT_1_TYPE` | `qbittorrent` | `qbittorrent`, `transmission` or `deluge` |
+| `CLIENT_1_NAME` | type and port | What the log and status page call it |
+| `CLIENT_1_HOST` | `127.0.0.1` | Or a private IP, such as your server's |
+| `CLIENT_1_PORT` | none | **WebUI** port, not the torrent port |
+| `CLIENT_1_USER` | none | qBittorrent and Transmission |
+| `CLIENT_1_PASS` | none | Deluge's default is `deluge` |
+| `STATUS_PORT` | off | Port for the status page |
 
-New connections can only leave through the tunnel. If it goes down, they stop.
-The only other traffic allowed out is the encrypted tunnel itself, replies to
-connections that came in, such as you opening the WebUI, and the exact private
-`HOST` and `PORT` of each client you list. This also means:
+Clients 2 to 5 use `CLIENT_2_` to `CLIENT_5_`.
 
-- The client can't start connections to your LAN or other containers. They can
-  still connect to it, at `protonforward:<WebUI port>`.
-- DNS only uses Proton's server. IPv6 is blocked.
+Instead of a `.conf` file in `/config`, you can copy these from it. If both are
+there, the file is used.
 
-Recreating protonforward also means recreating or restarting the client.
+| Config file | Variable |
+|---|---|
+| `PrivateKey` | `WIREGUARD_PRIVATE_KEY` |
+| `PublicKey` | `WIREGUARD_PUBLIC_KEY` |
+| `Endpoint` | `WIREGUARD_ENDPOINT` |
 
-## Test
+The forwarded ports are also in `/run/forwarded_port`, one per line.
+
+## Development
 
 `test/run.sh` runs everything against a fake Proton server in local Docker.

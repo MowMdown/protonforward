@@ -9,10 +9,12 @@ services:
       net.ipv4.conf.all.src_valid_mark: 1
     ports:
       - "8484:8484/tcp"     # qBittorrent WebUI
+      - "8000:8000/tcp"     # status page
     volumes:
       - ./protonforward:/config:ro   # put your Proton .conf file here
     environment:
       TZ: America/New_York
+      STATUS_PORT: 8000
 
       CLIENT_1_TYPE: qbittorrent
       CLIENT_1_NAME: qbittorrent

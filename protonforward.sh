@@ -8,6 +8,8 @@ GATEWAY=10.2.0.1
 PORT_FILE=/run/forwarded_port
 PATIENCE=60   # seconds something may take to start before it's logged as a problem
 EXTRA_PORT=56789   # Proton delivers the 2nd to 5th ports here, and up
+HOLD=65   # seconds for a port's 60 second lease to run out
+WWW=/run/www
 
 log() { echo "$(date '+%F %T') $*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
@@ -81,16 +83,34 @@ start_tunnel() {
 # Ask Proton for a port, or renew it. Prints the port.
 #   request_port <udp|tcp> <public port wanted> <port it is delivered to>
 request_port() {
-  { timeout 10 natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60 |
-    sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p'; } 2>/dev/null
+  reply=$(timeout 10 natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60 2>/dev/null) || true
+  echo "$reply" | sed -n 's/^Public IP address : //p' > /run/public_ip
+  echo "$reply" | sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p'
 }
 
 # get_port <slot> <current port>. Only the first can be delivered to its own
 # number (0 -> 1). The others arrive on EXTRA_PORT and up, and are redirected.
+# If UDP and TCP get different ports, asking again would renew both and keep them
+# apart, so /run/hold_<slot> says when both leases will have run out.
 get_port() {
-  if [ "$1" = 0 ]; then set -- 1 0; else set -- "${2:-0}" $((EXTRA_PORT + $1 - 1)); fi
+  slot=$1 tcp=''
+  if [ -f /run/hold_$slot ]; then
+    [ "$(date +%s)" -ge "$(cat /run/hold_$slot)" ] || return 1
+    rm /run/hold_$slot
+  fi
+  if [ $slot = 0 ]; then set -- 1 0; else set -- "${2:-0}" $((EXTRA_PORT + slot - 1)); fi
   udp=$(request_port udp "$1" "$2")
-  [ -n "$udp" ] && [ "$udp" = "$(request_port tcp "$1" "$2")" ] && echo "$udp"
+  if [ -n "$udp" ]; then
+    [ $slot = 0 ] || set -- "$udp" "$2"
+    tcp=$(request_port tcp "$1" "$2")
+  fi
+  now=$(date +%s)
+  echo "$now $udp $tcp" > /run/ports_$slot
+  if [ -n "$tcp" ] && [ "$udp" != "$tcp" ]; then
+    echo $((now + HOLD)) > /run/hold_$slot
+    log "Proton gave different UDP and TCP ports ($udp and $tcp)${who:+ for $who}. Asking again in $HOLD seconds" >&2
+  fi
+  [ -n "$udp" ] && [ "$udp" = "$tcp" ] && echo "$udp"
 }
 
 # Each set_<type> gives port $2 to the client at $1 (HOST:PORT), using $user,
@@ -185,6 +205,7 @@ update_client() {
       else text="${text}Set CLIENT_$1_PASS"; fi ;;
   esac
   eval "state_$1=\$state"
+  echo "$state" > /run/state_$1
   [ "$state" = "$last" ] || log "$(label "$1"): $text"
 }
 
@@ -204,6 +225,55 @@ update_firewall() {
   } | nft -f -
 }
 
+# Each stats_<type> prints download and upload speed, then bytes downloaded and
+# uploaded, for the client at $1. They use update_client's login, never their own.
+num() { echo "$2" | sed -n "s/.*\"$1\": *\([0-9]*\).*/\1/p"; }
+
+stats_qbittorrent() {
+  s=$(http "http://$1/api/v2/transfer/info") || return 0
+  echo "$(num dl_info_speed "$s") $(num up_info_speed "$s") $(num dl_info_data "$s") $(num up_info_data "$s")"
+}
+
+stats_transmission() {
+  url=http://$1/transmission/rpc
+  id=$(curl -s -m 3 -u "$user:$pass" -o /dev/null -D - "$url" | tr -d '\r' | grep -i '^x-transmission-session-id:') || return 0
+  s=$(http -u "$user:$pass" -H "$id" "$url" -d '{"method":"session-stats"}' | tr -d '\n') || return 0
+  now=$(echo "$s" | sed 's/.*"current-stats": *{\([^}]*\)}.*/\1/')
+  echo "$(num downloadSpeed "$s") $(num uploadSpeed "$s") $(num downloadedBytes "$now") $(num uploadedBytes "$now")"
+}
+
+stats_deluge() {
+  s=$(deluge "$1" core.get_session_status '[["payload_download_rate","payload_upload_rate","total_payload_download","total_payload_upload"]]') || return 0
+  echo "$(num payload_download_rate "$s") $(num payload_upload_rate "$s") $(num total_payload_download "$s") $(num total_payload_upload "$s")"
+}
+
+# Rewrites status.json for the status page every 5 seconds.
+write_status() {
+  set +e
+  http() { curl -sf -m 3 -b "$cookies" "$@"; }   # leaves the cookies to update_client
+  while :; do
+    list='' slot=0
+    for n in $clients; do
+      at='' udp='' tcp='' state=''
+      [ ! -f /run/ports_$slot ] || read -r at udp tcp < /run/ports_$slot
+      [ ! -f /run/state_$n ] || read -r state _ < /run/state_$n
+      set --
+      if [ "$state" = ok ]; then
+        type=$(setting $n TYPE) host=$(setting $n HOST) user=$(setting $n USER) pass=$(setting $n PASS) cookies=/run/client_$n
+        set -- $("stats_${type:-qbittorrent}" "${host:-127.0.0.1}:$(setting $n PORT)")
+        [ $# = 4 ] || state=down
+      fi
+      list="$list${list:+,}{\"name\":\"$(json "$(label $n)")\",\"state\":\"$state\",\"asked\":${at:-0},\"udp\":${udp:-0},\"tcp\":${tcp:-0}"
+      list="$list,\"down\":${1:-null},\"up\":${2:-null},\"downloaded\":${3:-null},\"uploaded\":${4:-null}}"
+      slot=$((slot + 1))
+    done
+    set -- $(wg show wg0 latest-handshakes 2>/dev/null) $(wg show wg0 transfer 2>/dev/null)   # key, time, key, received, sent
+    echo "{\"now\":$(date +%s),\"server\":\"${WIREGUARD_ENDPOINT%:*}\",\"ip\":\"$(cat /run/public_ip 2>/dev/null)\",\"handshake\":${2:-0},\"rx\":${4:-0},\"tx\":${5:-0},\"clients\":[$list]}" > $WWW/status.tmp
+    mv $WWW/status.tmp $WWW/status.json
+    sleep 5
+  done
+}
+
 # A Proton .conf in /config replaces the three WIREGUARD_ variables.
 read_config() {
   set -- /config/*.conf
@@ -218,7 +288,7 @@ read_config() {
 }
 conf_value() { tr -d '\r' < "$2" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p" | head -n 1; }
 
-rm -f "$PORT_FILE"
+rm -f "$PORT_FILE" /run/ports_* /run/hold_* /run/state_* /run/public_ip
 load_firewall ""
 trap 'exit 0' TERM INT
 
@@ -240,6 +310,15 @@ log "Tunnel started to $WIREGUARD_ENDPOINT, kill switch on"
 [ -n "$clients" ] || log "No CLIENT_n_PORT is set, so the port is only written to $PORT_FILE"
 clients=${clients:-0}   # still ask for one port
 
+if [ -n "${STATUS_PORT:-}" ]; then
+  echo "$STATUS_PORT" | grep -Eq '^[0-9]{1,5}$' || die "STATUS_PORT must be a port number"
+  mkdir -p $WWW
+  cp /usr/local/share/protonforward.html $WWW/index.html
+  httpd -p "$STATUS_PORT" -u nobody -h $WWW || die "Can't start the status page on port $STATUS_PORT"
+  write_status &
+  log "Status page on port $STATUS_PORT"
+fi
+
 while :; do
   delay=45 slot=0 changed='' got=''
   for n in $clients; do
@@ -253,6 +332,7 @@ while :; do
         log "Proton forwarded port $new${who:+ for $who}"
       elif [ -n "$warned" ]; then log "Port $new is working again"; fi
       got="$got $new"
+    elif [ -f /run/hold_$slot ]; then delay=5   # get_port logged it
     else
       delay=5 now=$(date +%s)
       [ -n "$since" ] || eval "since_$n=$now"

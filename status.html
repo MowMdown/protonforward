@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>protonforward</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#ddd, #383838); --dim: light-dark(#666, #a0a0a0); --good: light-dark(#18794e, #4cc38a); --bad: light-dark(#c62a2f, #ff8589); }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.25rem; }
+  dl { display: flex; flex-wrap: wrap; gap: 1rem 2.5rem; margin: 1.5rem 0; }
+  dt, th { color: var(--dim); font-size: .85rem; font-weight: normal; }
+  dd { margin: 0; }
+  div.scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: .5rem 1rem .5rem 0; border-top: 1px solid var(--line); white-space: nowrap; }
+  .good { color: var(--good); } .bad { color: var(--bad); }
+</style>
+<h1>protonforward</h1>
+<dl id="tunnel"></dl>
+<div class="scroll"><table>
+  <thead><tr><th>Client<th>Status<th>Port<th>Download<th>Upload<th>Downloaded<th>Uploaded</thead>
+  <tbody id="clients"></tbody>
+</table></div>
+<script>
+const el = (tag, text, cls = '') => Object.assign(document.createElement(tag), { textContent: text, className: cls });
+const size = n => {
+  if (n === null) return '–';
+  let i = 0;
+  while (n >= 1000 && i < 4) { n /= 1000; i++; }
+  return n.toFixed(i ? 1 : 0) + ' ' + ['B', 'kB', 'MB', 'GB', 'TB'][i];
+};
+const speed = n => n === null ? '–' : size(n) + '/s';
+const STATES = { ok: ['Connected', 'good'], waiting: ['Starting'], down: ['No answer', 'bad'], refused: ['Login refused', 'bad'], '': ['Waiting for a port'] };
+
+function port(c, now) {
+  if (!c.asked) return ['Waiting'];
+  if (!c.udp) return ['No answer from Proton', 'bad'];
+  if (c.udp !== c.tcp) return [`UDP ${c.udp}, TCP ${c.tcp || 'none'}`, 'bad'];
+  return now - c.asked > 120 ? [`${c.udp} (expired)`, 'bad'] : [c.udp];
+}
+
+function show(s) {
+  const age = s.now - s.handshake, up = s.handshake && age < 180;
+  const rows = [
+    ['Tunnel', up ? 'Up' : 'Down', up ? 'good' : 'bad'],
+    ['Last handshake', s.handshake ? `${age}s ago` : 'Never'],
+    ['VPN IP', s.ip || 'Unknown'],
+    ['Proton server', s.server],
+    ['Received', size(s.rx)],
+    ['Sent', size(s.tx)],
+  ];
+  document.getElementById('tunnel').replaceChildren(...rows.map(([name, value, cls]) => {
+    const div = el('div', '');
+    div.append(el('dt', name), el('dd', value, cls));
+    return div;
+  }));
+  document.getElementById('clients').replaceChildren(...s.clients.map(c => {
+    const tr = el('tr', '');
+    const state = c.name ? STATES[c.state] : ['–'];
+    tr.append(el('td', c.name || 'No client set'), el('td', ...state), el('td', ...port(c, s.now)),
+      ...[speed(c.down), speed(c.up), size(c.downloaded), size(c.uploaded)].map(t => el('td', t)));
+    return tr;
+  }));
+}
+
+let last = 0, changed = Date.now();
+async function refresh() {
+  try {
+    const s = await (await fetch('status.json', { cache: 'no-store', signal: AbortSignal.timeout(4000) })).json();
+    if (s.now !== last) { last = s.now; changed = Date.now(); }
+    show(s);
+  } catch {}
+  if (Date.now() - changed > 45000) document.getElementById('tunnel').replaceChildren(el('div', 'No answer from protonforward', 'bad'));
+}
+refresh();
+setInterval(refresh, 5000);
+</script>

@@ -59,7 +59,7 @@ docker network connect --ip $net.10 "$p-net" "$p-server"
 docker start "$p-server" >/dev/null
 
 case $suite in
-  clients) opts=(-e CLIENT_1_TYPE=qbittorrent -e CLIENT_1_PORT=8484 -e CLIENT_2_PORT=8485
+  clients) opts=(-e STATUS_PORT=8000 -p 127.0.0.1::8000 -e CLIENT_1_TYPE=qbittorrent -e CLIENT_1_PORT=8484 -e CLIENT_2_PORT=8485
     -e CLIENT_3_TYPE=transmission -e CLIENT_3_PORT=9091 -e CLIENT_3_USER=me -e 'CLIENT_3_PASS=se"cr$et'
     -e CLIENT_4_TYPE=deluge -e CLIENT_4_PORT=8112 -e CLIENT_5_PORT=8486) ;;
   remote) opts=(-e "CLIENT_1_NAME=my qbit" -e "CLIENT_1_HOST=$wan.30" -e CLIENT_1_PORT=8484 -e CLIENT_1_USER=admin -e CLIENT_1_PASS=adminadmin
@@ -135,6 +135,22 @@ clients)
   ok "port changes reach every qBittorrent" "$(qport 8484) $(qport 8485) $(qport 8486)" "40101 41101 41104"
   for i in 40101 56789 56790 56791 56792; do ok "peers can still connect ($i)" "$(peer_soon $i)" open; done
   ok "old port is closed" "$(peer 40001)" closed
+  status() { curl -s -m 5 "http://$(docker port "$p-vpn" 8000)/$1"; }
+  wait_for 20 '[ "$(status status.json | grep -o "\"udp\":4[01]10[0-9],\"tcp\":4[01]10[0-9],\"down\":[0-9]" | grep -c .)" = 5 ]'
+  json=$(status status.json)
+  ok "status page opens" "$(status | grep -c '<title>protonforward')" 1
+  ok "status shows the VPN IP and every client's port and traffic" "$(echo "$json" | docker run --rm -i pft-tools python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print(s["ip"], s["now"] - s["handshake"] < 180, s["rx"] > 0, [c["udp"] for c in s["clients"] if c["udp"] == c["tcp"] and c["state"] == "ok" and None not in c.values()])')" \
+    "8.8.8.8 True True [40101, 41101, 41102, 41103, 41104]"
+  ok "status shows no secrets" "$(echo "$json" | grep -c -F -e "$cpriv" -e 'cr$et')" 0
+  ok "status page is not reachable from the VPN" "$(peer 8000)" closed
+  docker exec "$p-server" touch /tmp/split; set_port 40201
+  wait_for 60 '[ "$(logged "different UDP and TCP ports (40201 and 40101)")" -ge 1 ]'
+  ok "a split port change is logged" "$(logged 'different UDP and TCP ports (40201 and 40101)')" 1
+  wait_for 150 '[ "$(logged "now listening on port 4[01]20")" = 5 ]'
+  ok "a split port change reaches every client" "$(logged 'now listening on port 4[01]20')" 5
   ;;
 remote)
   # CLIENT_1 by IP and password: lan passes the port on, as a published port does.
