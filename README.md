@@ -56,17 +56,17 @@ network. They need no client settings.
 
 ## Status page
 
-Shows the tunnel, the VPN IP, and each client's port, speed and traffic. It's off
-by default. To turn it on in Unraid, edit protonforward and use **Add another
-Path, Port, Variable** twice:
+Shows the tunnel, the VPN IP, and each client's port, speed and traffic. The
+Unraid template turns it on: click protonforward's icon, then **WebUI**, or open
+`http://<server IP>:8000`.
 
-| Type | Setting |
-|---|---|
-| Variable | Key `STATUS_PORT`, value `8000` |
-| Port | Container port `8000`, host port `8000` |
+It's read-only and has no password, so anyone on your network can open it. Clear
+**Status page port** to turn it off. If a client's WebUI already uses 8000, pick
+another port and change the published container port to match.
 
-Then open `http://<server IP>:8000`. Use a port that no client's WebUI uses. The
-page is read-only and has no password, so anyone on your network can open it.
+If you installed protonforward before v0.0.2 and don't see these settings, use
+**Add another Path, Port, Variable** to add a variable `STATUS_PORT` set to
+`8000`, and a port with container and host port `8000`.
 
 ## If something isn't working
 
@@ -112,7 +112,7 @@ protonforward.
 
 ## All settings
 
-The Unraid template has all of these except `STATUS_PORT`.
+The Unraid template has all of these.
 
 | Variable | Default | |
 |---|---|---|
