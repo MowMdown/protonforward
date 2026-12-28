@@ -77,12 +77,16 @@ If you installed protonforward before v0.0.2 and don't see these settings, use
 - **Deluge:** it only has a password. The default is `deluge`.
 - **No port from Proton:** check that the config was made with NAT-PMP on and a
   P2P server.
-- **The tunnel drops, or the port is lost:** after 2 minutes, protonforward
-  reconnects from a new local port, then tries again every minute. The kill switch
-  stays on, and your client doesn't need a restart.
+- **The tunnel drops:** protonforward notices within about 10 seconds, reconnects
+  from a new local port, and keeps trying. The kill switch stays on, and your client
+  doesn't need a restart.
+- **Only the port is lost:** your client stays online, so protonforward asks for the
+  port again for 2 minutes before it reconnects.
 - **A Proton server that goes down:** put `.conf` files for two or more servers in
-  the config folder. After 5 failed tries, protonforward switches to the next one.
-  It starts with the first by name, so `1-CH.conf` comes before `2-NL.conf`.
+  the config folder. After 3 failed tries, usually within a minute, protonforward
+  switches to the next one. It starts with the first by name, so `1-CH.conf` comes
+  before `2-NL.conf`, and stays on the one that works. Losing your own internet
+  connection for a minute can also make it switch.
 - **Different UDP and TCP ports:** protonforward waits 65 seconds for Proton to
   release both, then asks again.
 

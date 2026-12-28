@@ -78,15 +78,14 @@ if [ "$suite" = remote ]; then
     '[Peer]' '# CH#1' "PublicKey = $spub" 'AllowedIPs = 0.0.0.0/0, ::/0' '# Endpoint = [2001:db8::1]:51820' "Endpoint = $wan.10:51820" > "$tmp/config/wg-CH-1.conf"
   keys=(-v "$tmp/config:/config:ro")
 fi
-# The failover suite has a config for each of two servers, and shorter waits
+# The failover suite has a config for each of two servers
 if [ "$suite" = failover ]; then
   read -r spriv2 spub2 <<<"$(gen)"; read -r cpriv2 cpub2 <<<"$(gen)"
   server server2 11 "$spriv2" "$cpub2" 40051
   mkdir "$tmp/config"
   conf() { printf '%s\n' '[Interface]' "PrivateKey = $1" '[Peer]' "PublicKey = $2" "Endpoint = $3:51820"; }
   conf "$cpriv" "$spub" $wan.10 > "$tmp/config/a CH-1.conf"; conf "$cpriv2" "$spub2" $wan.11 > "$tmp/config/b NL-2.conf"
-  sed 's/^PATIENCE=60/PATIENCE=10/; s/^STUCK=120/STUCK=20/' protonforward.sh > "$tmp/short"; chmod 755 "$tmp/short"
-  keys=(-v "$tmp/config:/config:ro" -v "$tmp/short:/usr/local/bin/protonforward:ro")
+  keys=(-v "$tmp/config:/config:ro")
 fi
 # rp_filter=1 is the strictest host setting
 vip=$wan.40
@@ -202,7 +201,7 @@ killswitch)
   ok "its recovery is logged" "$(wait_for 40 '[ "$(logged "working again")" = 1 ]' && echo yes)" yes
   docker exec "$p-vpn" ip link del wg0
   capture; try_all; ok "no leaks with wg0 deleted" "$(leaks)" 0
-  ok "no connection with wg0 deleted" "$(web)" ""
+  wait_for 30 '[ "$(web)" = $net.10 ]'; ok "wg0 comes back by itself" "$(web)" $net.10
   docker restart -t 2 "$p-vpn" >/dev/null; docker restart -t 2 "$p-client" >/dev/null
   wait_for 60 '[ "$(web)" = $net.10 ]'; ok "works after a restart" "$(web)" $net.10
   # The capture itself must be able to see a leak
@@ -218,14 +217,22 @@ reconnect)
   capture
   docker exec "$p-server" nft "table ip d { chain i { type filter hook input priority 0; udp dport 51820 udp sport $old drop; }; }"
   ok "the connection is cut" "$(web)" ""
-  try_all
-  wait_for 260 '[ "$(logged "working again")" = 1 ]'
-  ok "the port comes back without a restart" "$(logged 'working again')" 1
+  try_all & wait_for 25 '[ "$(logged "Reconnected")" = 1 ]'
+  ok "the port comes back within 30 seconds, without a restart" "$(logged 'Reconnected')" 1
+  wait $!
   ok "from a new local port" "$([ "$(lport)" != "$old" ] && echo yes)" yes
   ok "it is logged once" "$(logged 'Reconnecting to Proton')" 1
   ok "clients keep their network" "$(docker exec "$p-vpn" cat /sys/class/net/wg0/ifindex) $(web)" "$link $net.10"
   ok "peers can reach it again" "$(peer_soon 40001)" open
   ok "no leaks while reconnecting" "$(leaks)" 0
+  # Losing only the port must not disturb a tunnel that works
+  old=$(lport)
+  docker exec "$p-server" nft 'table ip m { chain i { type filter hook input priority 0; iifname wg0 udp dport 5351 drop; }; }'
+  wait_for 120 '[ "$(logged "No port from Proton")" = 1 ]'
+  ok "a lost port is noticed while the tunnel works" "$(logged 'No port from Proton') $(web)" "1 $net.10"
+  ok "the tunnel is left alone" "$(lport) $(logged 'Reconnecting to Proton')" "$old 1"
+  docker exec "$p-server" nft delete table ip m
+  ok "the port comes back on the same connection" "$(wait_for 30 '[ "$(logged "working again")" = 1 ]' && lport)" "$old"
   ;;
 failover)
   qbit client 8484
@@ -234,16 +241,21 @@ failover)
   ok "the log says there is another" "$(logged '1 more .conf files')" 1
   link=$(docker exec "$p-vpn" cat /sys/class/net/wg0/ifindex)
   capture; docker stop -t 1 "$p-server" >/dev/null; try_all
-  wait_for 240 '[ "$(logged "listening on port 40051")" = 1 ]'
+  wait_for 75 '[ "$(logged "listening on port 40051")" = 1 ]'
   ok "it reconnects first" "$(docker logs "$p-vpn" 2>&1 | grep -o 'Reconnecting to Proton\|Switching to .*conf' | head -2 | tr '\n' ' ')" "Reconnecting to Proton Switching to b NL-2.conf "
   ok "the client gets the second server's port" "$(qport 8484)" 40051
   ok "traffic exits through the second server" "$(web)" $net.11
   ok "peers can reach it there" "$(peer2() { docker exec "$p-server2" python3 -c "import socket;socket.create_connection(('10.2.0.2',40051),3)" 2>/dev/null; }; wait_for 15 peer2 && echo open)" open
   ok "clients keep their network" "$(docker exec "$p-vpn" cat /sys/class/net/wg0/ifindex)" "$link"
   docker start "$p-server" >/dev/null; docker stop -t 1 "$p-server2" >/dev/null; try_all
-  wait_for 240 '[ "$(logged "listening on port 40001")" = 2 ]'
+  wait_for 75 '[ "$(logged "listening on port 40001")" = 2 ]'
   ok "it goes back to the first when the second is down" "$(web)" $net.10
   ok "no leaks while switching" "$(leaks)" 0
+  docker stop -t 1 "$p-server" >/dev/null
+  wait_for 120 '[ "$(logged "None of the 2 .conf files works")" = 1 ]'; sleep 30
+  ok "it says once when no server answers" "$(logged 'None of the 2 .conf files works') $(logged 'Switching to')" "1 3"
+  docker start "$p-server" "$p-server2" >/dev/null
+  ok "it recovers when they return" "$(wait_for 40 '[ -n "$(web)" ]' && echo yes)" yes
   ;;
 esac
 [ $fails = 0 ] || { echo "--- log"; docker logs "$p-vpn" 2>&1 | tail -15; }

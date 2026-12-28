@@ -8,7 +8,10 @@ GATEWAY=10.2.0.1
 PORT_FILE=/run/forwarded_port
 PATIENCE=60   # seconds something may take to start before it's logged as a problem
 EXTRA_PORT=56789   # Proton delivers the 2nd to 5th ports here, and up
-STUCK=120   # seconds without a port before the tunnel is reconnected
+RENEW=30   # seconds between renewals. A lease lasts 60, which leaves time to reconnect and keep the port
+WATCH=3   # seconds between checks that the tunnel still works
+TRIES=3   # connections to try before moving to the next .conf file
+STUCK=120   # seconds without a port before a tunnel that works is reconnected
 HOLD=65   # seconds for a port's 60 second lease to run out
 WWW=/run/www
 
@@ -87,36 +90,56 @@ start_tunnel() {
   echo "nameserver $GATEWAY" > /etc/resolv.conf
 }
 
-# Proton, or something on the way there, can drop one connection while the server
-# is fine. A new local port makes it a new connection. After 5 tries, move to the
-# next .conf file, if there is one. wg0 stays, so the kill switch holds and the
-# clients don't notice.
-reconnect() {
-  now=$(date +%s)
-  [ $((now - tried)) -ge $PATIENCE ] || return 0
-  tried=$now tries=$((tries + 1))
-  if [ $tries -gt 5 ] && [ $configs -gt 1 ]; then
-    tries=0
-    wg set wg0 peer "$WIREGUARD_PUBLIC_KEY" remove || true
-    use_config $((config % configs + 1))
-    log "Still no port. Switching to $config_name ($WIREGUARD_ENDPOINT)"
-    set_server || log "WireGuard rejected $config_name"
-    return 0
-  fi
-  wg set wg0 listen-port 0 || return 0   # 0 is a random free port
-  case $tries in
-    1) log "Reconnecting to Proton from a new local port" ;;
-    5) [ $configs = 1 ] || return 0
-      seen=$(wg show wg0 latest-handshakes | cut -f 2)
-      if [ $((now - ${seen:-0})) -ge 180 ]; then log "Proton's server still doesn't answer. If this lasts, use another server's .conf file"
-      else log "Proton's server answers, but gives no port. If this lasts, use another server's .conf file"; fi ;;
-  esac
+# True if wg0 received anything since the last time this was asked.
+heard() {
+  was=$rx
+  { read -r rx < /sys/class/net/wg0/statistics/rx_bytes; } 2>/dev/null || rx=''
+  [ -n "$rx" ] && [ "$rx" != "$was" ]
 }
+
+# A silent tunnel may only be idle, so ask Proton's gateway something. Any answer will do.
+tunnel_works() {
+  ! heard || return 0
+  timeout 5 natpmpc -g $GATEWAY >/dev/null 2>&1 &
+  ping -c 2 -W 3 $GATEWAY >/dev/null 2>&1 &
+  for _ in 1 2 3 4 5; do
+    sleep 1
+    ! heard || return 0
+  done
+  return 1
+}
+
+# reconnect <why>. Proton, or something on the way there, can drop one connection
+# while the server is fine, or the server can forget it. Adding the server again, from
+# a new local port, makes it a new connection. After TRIES of them, move to the next
+# .conf file, if there is one. wg0 stays, so the kill switch holds and the clients
+# don't notice.
+reconnect() {
+  clock; tried=$up tries=$((tries + 1)) text=''
+  if [ $tries = 1 ]; then text="$1. Reconnecting to Proton from a new local port"
+  elif [ $tries = $((TRIES * configs + 1)) ]; then
+    if [ $configs -gt 1 ]; then text="None of the $configs .conf files works. Is the internet connection up? Still trying them all"
+    elif [ "$(wg show wg0 latest-handshakes | cut -f 2)" -gt 0 ] 2>/dev/null; then text="Proton's server answers, but gives no port. If this lasts, use another server's .conf file"
+    else text="Proton's server still doesn't answer. If this lasts, use another server's .conf file"; fi
+  fi
+  wg set wg0 peer "$WIREGUARD_PUBLIC_KEY" remove 2>/dev/null || true
+  if [ $configs -gt 1 ] && [ $tries -gt 1 ] && [ $((tries % TRIES)) = 1 ]; then
+    use_config $((config % configs + 1))
+    rm -f /run/hold_*   # those leases were the other server's
+    [ $tries -gt $((TRIES * configs)) ] || text="$1. Switching to $config_name ($WIREGUARD_ENDPOINT)"
+  fi
+  [ -z "$text" ] || log "$text"
+  if [ ! -e /sys/class/net/wg0 ]; then start_tunnel
+  else set_server || log "WireGuard rejected ${config_name:-the keys or endpoint}"; fi
+}
+
+# Sets $up to the seconds since boot, which don't jump when the clock is set.
+clock() { read -r up _ < /proc/uptime; up=${up%.*}; }
 
 # Ask Proton for a port, or renew it. Prints the port.
 #   request_port <udp|tcp> <public port wanted> <port it is delivered to>
 request_port() {
-  { reply=$(timeout 10 natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60); } 2>/dev/null || true   # also hides the shell's "Terminated"
+  { reply=$(timeout 5 natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60); } 2>/dev/null || true   # also hides the shell's "Terminated"
   echo "$reply" | sed -n 's/^Public IP address : //p' > /run/public_ip
   echo "$reply" | sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p'
 }
@@ -300,8 +323,8 @@ write_status() {
       list="$list,\"down\":${1:-null},\"up\":${2:-null},\"downloaded\":${3:-null},\"uploaded\":${4:-null}}"
       slot=$((slot + 1))
     done
-    set -- $(wg show wg0 latest-handshakes 2>/dev/null) $(wg show wg0 transfer 2>/dev/null)   # key, time, key, received, sent
-    echo "{\"now\":$(date +%s),\"server\":\"$(cat /run/server)\",\"ip\":\"$(cat /run/public_ip 2>/dev/null)\",\"handshake\":${2:-0},\"rx\":${4:-0},\"tx\":${5:-0},\"clients\":[$list]}" > $WWW/status.tmp
+    set -- $(cat /sys/class/net/wg0/statistics/[rt]x_bytes 2>/dev/null) $(wg show wg0 latest-handshakes 2>/dev/null)   # received, sent, key, time
+    echo "{\"now\":$(date +%s),\"server\":\"$(cat /run/server)\",\"ip\":\"$(cat /run/public_ip 2>/dev/null)\",\"handshake\":${4:-0},\"rx\":${1:-0},\"tx\":${2:-0},\"clients\":[$list]}" > $WWW/status.tmp
     mv $WWW/status.tmp $WWW/status.json
     sleep 5
   done
@@ -364,7 +387,7 @@ start_tunnel
 log "Tunnel started to $WIREGUARD_ENDPOINT, kill switch on"
 [ -n "$clients" ] || log "No CLIENT_n_PORT is set, so the port is only written to $PORT_FILE"
 clients=${clients:-0}   # still ask for one port
-tried=0 tries=0
+tried=0 tries=0 rx=''
 
 if [ -n "${STATUS_PORT:-}" ]; then
   echo "$STATUS_PORT" | grep -Eq '^[0-9]{1,5}$' || die "STATUS_PORT must be a port number"
@@ -376,14 +399,17 @@ if [ -n "${STATUS_PORT:-}" ]; then
 fi
 
 while :; do
-  delay=45 slot=0 changed='' got=''
+  delay=$RENEW slot=0 changed='' got=''
   for n in $clients; do
     # since: when this port stopped working. warned: that it was logged
     who=$(label "$n")
     eval "old=\${port_$n:-} since=\${since_$n:-} warned=\${warned_$n:-}"
     if new=$(get_port $slot "$old"); then
       eval "since_$n='' warned_$n=''"
-      [ $slot != 0 ] || tried=0 tries=0
+      if [ $slot = 0 ] && [ $tries -gt 0 ]; then
+        tries=0
+        log "Reconnected${config_name:+ with $config_name}"
+      fi
       if [ "$new" != "$old" ]; then
         eval "port_$n=\$new"; changed=1
         log "Proton forwarded port $new${who:+ for $who}"
@@ -391,15 +417,16 @@ while :; do
       got="$got $new"
     elif [ -f /run/hold_$slot ]; then delay=5   # get_port logged it
     else
-      delay=5 now=$(date +%s)
+      clock; delay=5 now=$up
       [ -n "$since" ] || eval "since_$n=$now"
       if [ -z "$warned" ] && [ $((now - ${since:-$now})) -ge $PATIENCE ]; then
         eval "warned_$n=1"
         if [ $slot = 0 ]; then log "No port from Proton. Check the keys and endpoint, and that the server is P2P with NAT-PMP on. Still trying"
         else log "No port from Proton for $who. Still trying"; fi
       elif [ -z "$since$old" ]; then log "Waiting for a port from Proton${who:+ for $who}"; fi
-      if [ $slot = 0 ]; then   # no first port means no tunnel
-        [ $((now - ${since:-$now})) -lt $STUCK ] || reconnect
+      if [ $slot = 0 ]; then   # is it only the port, or the whole tunnel?
+        if ! tunnel_works; then delay=0; reconnect "No answer through the tunnel"
+        elif [ $((now - ${since:-$now})) -ge $STUCK ] && [ $((now - tried)) -ge $PATIENCE ]; then delay=0; reconnect "Still no port"; fi
         break
       fi
     fi
@@ -413,5 +440,9 @@ while :; do
       [ "$n" = 0 ] || [ -z "$p" ] || update_client "$n" "$p"
     done
   fi
-  sleep $delay & wait $!
+  clock; next=$((up + delay))
+  while clock; [ $up -lt $next ]; do
+    sleep $WATCH & wait $!
+    tunnel_works || { reconnect "No answer through the tunnel"; break; }
+  done
 done
