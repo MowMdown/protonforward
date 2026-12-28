@@ -18,8 +18,8 @@ disconnect each other.
 
 ### 2. Install protonforward
 
-1. Put the `.conf` file in `/mnt/user/appdata/protonforward`. Any name works, but
-   keep only one there.
+1. Put the `.conf` file in `/mnt/user/appdata/protonforward`. Any name
+   works. Add a second server's file if you want one to fall back on.
 2. Add the container from the
    [protonforward template](https://github.com/mowmdown/unraid-plugins/blob/main/templates/protonforward.xml).
 3. Set **Client 1 type**, and set **Client 1 WebUI port** to the port your
@@ -77,6 +77,12 @@ If you installed protonforward before v0.0.2 and don't see these settings, use
 - **Deluge:** it only has a password. The default is `deluge`.
 - **No port from Proton:** check that the config was made with NAT-PMP on and a
   P2P server.
+- **The tunnel drops, or the port is lost:** after 2 minutes, protonforward
+  reconnects from a new local port, then tries again every minute. The kill switch
+  stays on, and your client doesn't need a restart.
+- **A Proton server that goes down:** put `.conf` files for two or more servers in
+  the config folder. After 5 failed tries, protonforward switches to the next one.
+  It starts with the first by name, so `1-CH.conf` comes before `2-NL.conf`.
 - **Different UDP and TCP ports:** protonforward waits 65 seconds for Proton to
   release both, then asks again.
 

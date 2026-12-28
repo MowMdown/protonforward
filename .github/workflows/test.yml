@@ -1,0 +1,15 @@
+# Runs every test suite, against a fake Proton server.
+name: Test
+on:
+  push:
+    branches: [dev]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo modprobe wireguard
+      - run: sudo test/run.sh

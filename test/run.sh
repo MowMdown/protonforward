@@ -4,7 +4,7 @@
 #   test/run.sh             every suite, side by side
 #   test/run.sh killswitch  just that one
 cd "$(dirname "$0")/.." || exit 1
-suites=(clients remote killswitch)
+suites=(clients remote killswitch reconnect failover)
 
 if [ $# = 0 ]; then
   docker build -q -t protonforward:test . >/dev/null || exit 1
@@ -27,7 +27,7 @@ for i in "${!suites[@]}"; do [ "${suites[$i]}" = "$suite" ] && n=$i; done
 p=pft-$suite wan=10.99.$n net=10.98.$n fails=0
 tmp=$(mktemp -d)
 clean() {
-  docker rm -fv "$p"-{client,client2,client3,client4,client5,cap,vpn,server,web,lan} >/dev/null 2>&1
+  docker rm -fv "$p"-{client,client2,client3,client4,client5,cap,vpn,server,server2,web,lan} >/dev/null 2>&1
   docker network rm "$p-wan" "$p-net" >/dev/null 2>&1; rm -rf "$tmp"
 }
 trap clean EXIT
@@ -47,16 +47,19 @@ class H(BaseHTTPRequestHandler):
     def do_GET(s): s.send_response(200); s.end_headers(); s.wfile.write(s.client_address[0].encode())
 HTTPServer(("",80),H).serve_forever()' >/dev/null
 docker run -d --name "$p-lan" --network "$p-wan" --ip $wan.30 --cap-add NET_ADMIN pft-tools sleep infinity >/dev/null
-docker create --name "$p-server" --network "$p-wan" --ip $wan.10 --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 \
-  -v "$PWD/test/server.py:/server.py:ro" pft-tools sh -c "
-  echo 40001 > /tmp/port; echo '$spriv' > /tmp/k
-  ip link add wg0 type wireguard; wg set wg0 listen-port 51820 private-key /tmp/k peer '$cpub' allowed-ips 10.2.0.2/32
-  ip addr add 10.2.0.1/24 dev wg0; ip link set wg0 up
-  nft 'table ip n { chain p { type nat hook postrouting priority 100; iifname wg0 masquerade; }; }'
-  dnsmasq --no-resolv --listen-address=10.2.0.1 --bind-interfaces --address=/tunnel.test/$net.20
-  exec python3 /server.py" >/dev/null
-docker network connect --ip $net.10 "$p-net" "$p-server"
-docker start "$p-server" >/dev/null
+server() { # name, last part of its IPs, private key, client's public key, port it gives
+  docker create --name "$p-$1" --network "$p-wan" --ip "$wan.$2" --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 \
+    -v "$PWD/test/server.py:/server.py:ro" pft-tools sh -c "
+    echo $5 > /tmp/port; echo '$3' > /tmp/k
+    ip link add wg0 type wireguard; wg set wg0 listen-port 51820 private-key /tmp/k peer '$4' allowed-ips 10.2.0.2/32
+    ip addr add 10.2.0.1/24 dev wg0; ip link set wg0 up
+    nft 'table ip n { chain p { type nat hook postrouting priority 100; iifname wg0 masquerade; }; }'
+    dnsmasq --no-resolv --listen-address=10.2.0.1 --bind-interfaces --address=/tunnel.test/$net.20
+    exec python3 /server.py" >/dev/null
+  docker network connect --ip "$net.$2" "$p-net" "$p-$1"
+  docker start "$p-$1" >/dev/null
+}
+server server 10 "$spriv" "$cpub" 40001
 
 case $suite in
   clients) opts=(-e STATUS_PORT=8000 -p 127.0.0.1::8000 -e CLIENT_1_TYPE=qbittorrent -e CLIENT_1_PORT=8484 -e CLIENT_2_PORT=8485
@@ -65,7 +68,7 @@ case $suite in
   remote) opts=(-e "CLIENT_1_NAME=my qbit" -e "CLIENT_1_HOST=$wan.30" -e CLIENT_1_PORT=8484 -e CLIENT_1_USER=admin -e CLIENT_1_PASS=adminadmin
     -e CLIENT_2_PORT=8485 -e CLIENT_4_TYPE=deluge -e CLIENT_4_PORT=8112 -e CLIENT_4_PASS=wrong
     -e CLIENT_5_TYPE=transmission -e CLIENT_5_PORT=9999) ;;
-  killswitch) opts=(-e CLIENT_1_PORT=8484) ;;
+  killswitch | reconnect | failover) opts=(-e CLIENT_1_PORT=8484) ;;
 esac
 # The remote suite uses a .conf file, with Windows line endings as the worst case
 keys=(-e WIREGUARD_PRIVATE_KEY="$cpriv" -e WIREGUARD_PUBLIC_KEY="$spub" -e "WIREGUARD_ENDPOINT=$wan.10:51820")
@@ -74,6 +77,16 @@ if [ "$suite" = remote ]; then
   printf '%s\r\n' '[Interface]' '# NAT-PMP (Port Forwarding) = on' "PrivateKey = $cpriv" 'Address = 10.2.0.2/32, 2a07:b944::2:2/128' 'DNS = 10.2.0.1' '' \
     '[Peer]' '# CH#1' "PublicKey = $spub" 'AllowedIPs = 0.0.0.0/0, ::/0' '# Endpoint = [2001:db8::1]:51820' "Endpoint = $wan.10:51820" > "$tmp/config/wg-CH-1.conf"
   keys=(-v "$tmp/config:/config:ro")
+fi
+# The failover suite has a config for each of two servers, and shorter waits
+if [ "$suite" = failover ]; then
+  read -r spriv2 spub2 <<<"$(gen)"; read -r cpriv2 cpub2 <<<"$(gen)"
+  server server2 11 "$spriv2" "$cpub2" 40051
+  mkdir "$tmp/config"
+  conf() { printf '%s\n' '[Interface]' "PrivateKey = $1" '[Peer]' "PublicKey = $2" "Endpoint = $3:51820"; }
+  conf "$cpriv" "$spub" $wan.10 > "$tmp/config/a CH-1.conf"; conf "$cpriv2" "$spub2" $wan.11 > "$tmp/config/b NL-2.conf"
+  sed 's/^PATIENCE=60/PATIENCE=10/; s/^STUCK=120/STUCK=20/' protonforward.sh > "$tmp/short"; chmod 755 "$tmp/short"
+  keys=(-v "$tmp/config:/config:ro" -v "$tmp/short:/usr/local/bin/protonforward:ro")
 fi
 # rp_filter=1 is the strictest host setting
 vip=$wan.40
@@ -102,7 +115,7 @@ set_port() { docker exec "$p-server" sh -c "echo $1 > /tmp/port"; }
 # Leaks: anything leaving eth0 that isn't the encrypted tunnel
 capture() {
   docker run -d --name "$p-cap" --network "container:$p-vpn" --cap-add NET_RAW --cap-add NET_ADMIN pft-tools \
-    tcpdump -lnni eth0 "src host $vip and not arp and not (udp and dst host $wan.10 and dst port 51820)" >/dev/null
+    tcpdump -lnni eth0 "src host $vip and not arp and not (udp and (dst host $wan.10 or dst host $wan.11) and dst port 51820)" >/dev/null
   wait_for 10 "docker logs $p-cap 2>&1 | grep -q 'listening on'"
 }
 leaks() { docker logs "$p-cap" 2>/dev/null | grep -c .; docker rm -f "$p-cap" >/dev/null; }
@@ -183,6 +196,7 @@ killswitch)
   ok "no connection with the VPN server down" "$(web)" ""
   wait_for 130 '[ "$(logged "No port from Proton")" = 1 ]'
   ok "a lost port is logged once" "$(logged 'No port from Proton')" 1
+  ok "the log has no noise from it" "$(logged Terminated)" 0
   docker start "$p-server" >/dev/null
   wait_for 60 '[ "$(web)" = $net.10 ]'; ok "recovers when the server returns" "$(web)" $net.10
   ok "its recovery is logged" "$(wait_for 40 '[ "$(logged "working again")" = 1 ]' && echo yes)" yes
@@ -194,6 +208,42 @@ killswitch)
   # The capture itself must be able to see a leak
   docker exec "$p-vpn" nft flush ruleset; docker exec "$p-vpn" ip link del wg0
   capture; try_all; ok "the leak check catches a real leak" "$([ "$(leaks)" -gt 0 ] && echo yes)" yes
+  ;;
+reconnect)
+  # The server drops this one connection for good, by the port it comes from
+  qbit client 8484
+  wait_for 90 '[ "$(logged "listening on port 40001")" = 1 ]'
+  lport() { docker exec "$p-vpn" wg show wg0 listen-port; }
+  old=$(lport) link=$(docker exec "$p-vpn" cat /sys/class/net/wg0/ifindex)
+  capture
+  docker exec "$p-server" nft "table ip d { chain i { type filter hook input priority 0; udp dport 51820 udp sport $old drop; }; }"
+  ok "the connection is cut" "$(web)" ""
+  try_all
+  wait_for 260 '[ "$(logged "working again")" = 1 ]'
+  ok "the port comes back without a restart" "$(logged 'working again')" 1
+  ok "from a new local port" "$([ "$(lport)" != "$old" ] && echo yes)" yes
+  ok "it is logged once" "$(logged 'Reconnecting to Proton')" 1
+  ok "clients keep their network" "$(docker exec "$p-vpn" cat /sys/class/net/wg0/ifindex) $(web)" "$link $net.10"
+  ok "peers can reach it again" "$(peer_soon 40001)" open
+  ok "no leaks while reconnecting" "$(leaks)" 0
+  ;;
+failover)
+  qbit client 8484
+  wait_for 90 '[ "$(logged "listening on port 40001")" = 1 ]'
+  ok "the first config is used" "$(logged 'Using a CH-1.conf') $(web)" "1 $net.10"
+  ok "the log says there is another" "$(logged '1 more .conf files')" 1
+  link=$(docker exec "$p-vpn" cat /sys/class/net/wg0/ifindex)
+  capture; docker stop -t 1 "$p-server" >/dev/null; try_all
+  wait_for 240 '[ "$(logged "listening on port 40051")" = 1 ]'
+  ok "it reconnects first" "$(docker logs "$p-vpn" 2>&1 | grep -o 'Reconnecting to Proton\|Switching to .*conf' | head -2 | tr '\n' ' ')" "Reconnecting to Proton Switching to b NL-2.conf "
+  ok "the client gets the second server's port" "$(qport 8484)" 40051
+  ok "traffic exits through the second server" "$(web)" $net.11
+  ok "peers can reach it there" "$(peer2() { docker exec "$p-server2" python3 -c "import socket;socket.create_connection(('10.2.0.2',40051),3)" 2>/dev/null; }; wait_for 15 peer2 && echo open)" open
+  ok "clients keep their network" "$(docker exec "$p-vpn" cat /sys/class/net/wg0/ifindex)" "$link"
+  docker start "$p-server" >/dev/null; docker stop -t 1 "$p-server2" >/dev/null; try_all
+  wait_for 240 '[ "$(logged "listening on port 40001")" = 2 ]'
+  ok "it goes back to the first when the second is down" "$(web)" $net.10
+  ok "no leaks while switching" "$(leaks)" 0
   ;;
 esac
 [ $fails = 0 ] || { echo "--- log"; docker logs "$p-vpn" 2>&1 | tail -15; }

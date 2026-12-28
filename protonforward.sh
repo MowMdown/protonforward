@@ -8,6 +8,7 @@ GATEWAY=10.2.0.1
 PORT_FILE=/run/forwarded_port
 PATIENCE=60   # seconds something may take to start before it's logged as a problem
 EXTRA_PORT=56789   # Proton delivers the 2nd to 5th ports here, and up
+STUCK=120   # seconds without a port before the tunnel is reconnected
 HOLD=65   # seconds for a port's 60 second lease to run out
 WWW=/run/www
 
@@ -61,12 +62,18 @@ table inet protonforward {
 EOF
 }
 
+# Point wg0 at the server in the WIREGUARD_ variables, from a new local port.
+set_server() {
+  printf '%s\n' "$WIREGUARD_PRIVATE_KEY" | wg set wg0 listen-port 0 fwmark $MARK private-key /dev/stdin \
+    peer "$WIREGUARD_PUBLIC_KEY" endpoint "$WIREGUARD_ENDPOINT" \
+    allowed-ips 0.0.0.0/0 persistent-keepalive 25 || return 1
+  echo "${WIREGUARD_ENDPOINT%:*}" > /run/server
+}
+
 start_tunnel() {
   ip link del wg0 2>/dev/null || true
   ip link add wg0 type wireguard || die "can't create wg0: the host needs WireGuard and the container needs NET_ADMIN"
-  printf '%s\n' "$WIREGUARD_PRIVATE_KEY" | wg set wg0 fwmark $MARK private-key /dev/stdin \
-    peer "$WIREGUARD_PUBLIC_KEY" endpoint "$WIREGUARD_ENDPOINT" \
-    allowed-ips 0.0.0.0/0 persistent-keepalive 25 || die "WireGuard rejected the keys or endpoint"
+  set_server || die "WireGuard rejected the keys or endpoint"
   ip address add 10.2.0.2/32 dev wg0
   ip link set wg0 mtu 1420 up
   ip route replace $GATEWAY dev wg0
@@ -80,10 +87,36 @@ start_tunnel() {
   echo "nameserver $GATEWAY" > /etc/resolv.conf
 }
 
+# Proton, or something on the way there, can drop one connection while the server
+# is fine. A new local port makes it a new connection. After 5 tries, move to the
+# next .conf file, if there is one. wg0 stays, so the kill switch holds and the
+# clients don't notice.
+reconnect() {
+  now=$(date +%s)
+  [ $((now - tried)) -ge $PATIENCE ] || return 0
+  tried=$now tries=$((tries + 1))
+  if [ $tries -gt 5 ] && [ $configs -gt 1 ]; then
+    tries=0
+    wg set wg0 peer "$WIREGUARD_PUBLIC_KEY" remove || true
+    use_config $((config % configs + 1))
+    log "Still no port. Switching to $config_name ($WIREGUARD_ENDPOINT)"
+    set_server || log "WireGuard rejected $config_name"
+    return 0
+  fi
+  wg set wg0 listen-port 0 || return 0   # 0 is a random free port
+  case $tries in
+    1) log "Reconnecting to Proton from a new local port" ;;
+    5) [ $configs = 1 ] || return 0
+      seen=$(wg show wg0 latest-handshakes | cut -f 2)
+      if [ $((now - ${seen:-0})) -ge 180 ]; then log "Proton's server still doesn't answer. If this lasts, use another server's .conf file"
+      else log "Proton's server answers, but gives no port. If this lasts, use another server's .conf file"; fi ;;
+  esac
+}
+
 # Ask Proton for a port, or renew it. Prints the port.
 #   request_port <udp|tcp> <public port wanted> <port it is delivered to>
 request_port() {
-  reply=$(timeout 10 natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60 2>/dev/null) || true
+  { reply=$(timeout 10 natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60); } 2>/dev/null || true   # also hides the shell's "Terminated"
   echo "$reply" | sed -n 's/^Public IP address : //p' > /run/public_ip
   echo "$reply" | sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p'
 }
@@ -268,23 +301,49 @@ write_status() {
       slot=$((slot + 1))
     done
     set -- $(wg show wg0 latest-handshakes 2>/dev/null) $(wg show wg0 transfer 2>/dev/null)   # key, time, key, received, sent
-    echo "{\"now\":$(date +%s),\"server\":\"${WIREGUARD_ENDPOINT%:*}\",\"ip\":\"$(cat /run/public_ip 2>/dev/null)\",\"handshake\":${2:-0},\"rx\":${4:-0},\"tx\":${5:-0},\"clients\":[$list]}" > $WWW/status.tmp
+    echo "{\"now\":$(date +%s),\"server\":\"$(cat /run/server)\",\"ip\":\"$(cat /run/public_ip 2>/dev/null)\",\"handshake\":${2:-0},\"rx\":${4:-0},\"tx\":${5:-0},\"clients\":[$list]}" > $WWW/status.tmp
     mv $WWW/status.tmp $WWW/status.json
     sleep 5
   done
 }
 
-# A Proton .conf in /config replaces the three WIREGUARD_ variables.
-read_config() {
-  set -- /config/*.conf
-  [ -f "$1" ] || return 0
-  [ $# = 1 ] || die "Found $# .conf files in /config. Keep only the one to use"
-  WIREGUARD_PRIVATE_KEY=$(conf_value PrivateKey "$1")
-  WIREGUARD_PUBLIC_KEY=$(conf_value PublicKey "$1")
-  WIREGUARD_ENDPOINT=$(conf_value Endpoint "$1")
-  [ -n "$WIREGUARD_PRIVATE_KEY" ] && [ -n "$WIREGUARD_PUBLIC_KEY" ] && [ -n "$WIREGUARD_ENDPOINT" ] ||
-    die "${1##*/} needs a PrivateKey, PublicKey and Endpoint. Download it again from Proton"
-  log "Using ${1##*/}"
+# Proton .conf files in /config replace the three WIREGUARD_ variables. They are all
+# checked at the start, and used in the order of their names.
+read_configs() {
+  configs=0
+  for file in /config/*.conf; do
+    [ -f "$file" ] || continue
+    configs=$((configs + 1))
+    eval "config_$configs=\$file"
+    eval "key_$configs=\$(conf_value PrivateKey \"\$file\") peer_$configs=\$(conf_value PublicKey \"\$file\") endpoint_$configs=\$(conf_value Endpoint \"\$file\")"
+    use_config $configs
+    [ -n "$WIREGUARD_PRIVATE_KEY" ] && [ -n "$WIREGUARD_PUBLIC_KEY" ] && [ -n "$WIREGUARD_ENDPOINT" ] ||
+      die "$config_name needs a PrivateKey, PublicKey and Endpoint. Download it again from Proton"
+    allow_endpoint
+  done
+  if [ $configs = 0 ]; then
+    [ -n "${WIREGUARD_PRIVATE_KEY:-}" ] && [ -n "${WIREGUARD_PUBLIC_KEY:-}" ] && [ -n "${WIREGUARD_ENDPOINT:-}" ] ||
+      die "Put your Proton WireGuard .conf file in /config, or set WIREGUARD_PRIVATE_KEY, WIREGUARD_PUBLIC_KEY and WIREGUARD_ENDPOINT"
+    allow_endpoint
+    configs=1
+    return 0
+  fi
+  use_config 1
+  log "Using $config_name"
+  [ $configs = 1 ] || log "$((configs - 1)) more .conf files to switch to if it stops working"
+}
+
+use_config() {
+  config=$1
+  eval "config_name=\${config_$1##*/} WIREGUARD_PRIVATE_KEY=\$key_$1 WIREGUARD_PUBLIC_KEY=\$peer_$1 WIREGUARD_ENDPOINT=\$endpoint_$1"
+}
+
+# Checks the endpoint, and adds it to the kill switch's rules.
+allow_endpoint() {
+  echo "$WIREGUARD_ENDPOINT" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$' ||
+    die "${config_name:-WIREGUARD_ENDPOINT}: the endpoint must be an IP and port, such as 203.0.113.5:51820"
+  endpoints="$endpoints
+    ip daddr ${WIREGUARD_ENDPOINT%:*} udp dport ${WIREGUARD_ENDPOINT#*:} meta mark $MARK accept"
 }
 conf_value() { tr -d '\r' < "$2" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p" | head -n 1; }
 
@@ -292,13 +351,9 @@ rm -f "$PORT_FILE" /run/ports_* /run/hold_* /run/state_* /run/public_ip
 load_firewall ""
 trap 'exit 0' TERM INT
 
-read_config
-[ -n "${WIREGUARD_PRIVATE_KEY:-}" ] && [ -n "${WIREGUARD_PUBLIC_KEY:-}" ] && [ -n "${WIREGUARD_ENDPOINT:-}" ] ||
-  die "Put your Proton WireGuard .conf file in /config, or set WIREGUARD_PRIVATE_KEY, WIREGUARD_PUBLIC_KEY and WIREGUARD_ENDPOINT"
-echo "$WIREGUARD_ENDPOINT" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$' ||
-  die "WIREGUARD_ENDPOINT must be an IP and port, such as 203.0.113.5:51820"
-
-load_firewall "ip daddr ${WIREGUARD_ENDPOINT%:*} udp dport ${WIREGUARD_ENDPOINT#*:} meta mark $MARK accept"
+endpoints='' config_name=''
+read_configs
+load_firewall "$endpoints"
 clients=''
 for n in 1 2 3 4 5; do
   [ -n "$(setting $n PORT)" ] || continue
@@ -309,6 +364,7 @@ start_tunnel
 log "Tunnel started to $WIREGUARD_ENDPOINT, kill switch on"
 [ -n "$clients" ] || log "No CLIENT_n_PORT is set, so the port is only written to $PORT_FILE"
 clients=${clients:-0}   # still ask for one port
+tried=0 tries=0
 
 if [ -n "${STATUS_PORT:-}" ]; then
   echo "$STATUS_PORT" | grep -Eq '^[0-9]{1,5}$' || die "STATUS_PORT must be a port number"
@@ -327,6 +383,7 @@ while :; do
     eval "old=\${port_$n:-} since=\${since_$n:-} warned=\${warned_$n:-}"
     if new=$(get_port $slot "$old"); then
       eval "since_$n='' warned_$n=''"
+      [ $slot != 0 ] || tried=0 tries=0
       if [ "$new" != "$old" ]; then
         eval "port_$n=\$new"; changed=1
         log "Proton forwarded port $new${who:+ for $who}"
@@ -341,7 +398,10 @@ while :; do
         if [ $slot = 0 ]; then log "No port from Proton. Check the keys and endpoint, and that the server is P2P with NAT-PMP on. Still trying"
         else log "No port from Proton for $who. Still trying"; fi
       elif [ -z "$since$old" ]; then log "Waiting for a port from Proton${who:+ for $who}"; fi
-      [ $slot != 0 ] || break   # no first port means no tunnel
+      if [ $slot = 0 ]; then   # no first port means no tunnel
+        [ $((now - ${since:-$now})) -lt $STUCK ] || reconnect
+        break
+      fi
     fi
     slot=$((slot + 1))
   done
