@@ -68,6 +68,15 @@ If you installed protonforward before v0.0.2 and don't see these settings, use
 **Add another Path, Port, Variable** to add a variable `STATUS_PORT` set to
 `8000`, and a port with container and host port `8000`.
 
+## When the VPN is down
+
+If protonforward can't reconnect at once, your clients' WebUIs show a "Check VPN
+status" page instead, about 20 seconds after the VPN went down. It links to the
+status page if that's on, and turns back into the WebUI when the VPN returns.
+
+The clients keep running. Apps that use a client through its WebUI port, such as
+Sonarr and Radarr, get an error (503) in the meantime.
+
 ## If something isn't working
 
 - **Login refused:** fix the username or password, then restart protonforward. It

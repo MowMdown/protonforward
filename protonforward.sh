@@ -8,7 +8,9 @@ GATEWAY=10.2.0.1
 PORT_FILE=/run/forwarded_port
 PATIENCE=60   # seconds something may take to start before it's logged as a problem
 EXTRA_PORT=56789   # Proton delivers the 2nd to 5th ports here, and up
+DOWN_PORT=56788   # answers for the WebUIs while the VPN is down
 RENEW=30   # seconds between renewals. A lease lasts 60, which leaves time to reconnect and keep the port
+WAIT=15   # seconds Proton gets to answer a port request, at first
 WATCH=3   # seconds between checks that the tunnel still works
 TRIES=3   # connections to try before moving to the next .conf file
 STUCK=120   # seconds without a port before a tunnel that works is reconnected
@@ -30,6 +32,7 @@ table inet protonforward {
   set forwarded { type inet_service; }
   map redirects { type inet_service : inet_service; }
   set clients { type ipv4_addr . inet_service; }
+  set webuis { type inet_service; }
   chain prerouting {
     type filter hook prerouting priority mangle;
     iifname != { "lo", "wg0" } ct state new ct mark set $MARK
@@ -38,6 +41,7 @@ table inet protonforward {
   chain deliver {
     type nat hook prerouting priority dstnat;
     iifname "wg0" meta l4proto { tcp, udp } redirect to :th dport map @redirects
+    iifname != { "lo", "wg0" } tcp dport @webuis redirect to :$DOWN_PORT
   }
   chain reroute {
     type route hook output priority mangle;
@@ -48,6 +52,7 @@ table inet protonforward {
   chain input {
     type filter hook input priority filter; policy drop;
     iifname "lo" accept
+    iifname != "wg0" tcp dport @webuis reject with tcp reset
     ct state established,related accept
     iifname "wg0" meta l4proto { tcp, udp } th dport @forwarded accept
     iifname != "wg0" accept
@@ -125,7 +130,7 @@ reconnect() {
   wg set wg0 peer "$WIREGUARD_PUBLIC_KEY" remove 2>/dev/null || true
   if [ $configs -gt 1 ] && [ $tries -gt 1 ] && [ $((tries % TRIES)) = 1 ]; then
     use_config $((config % configs + 1))
-    rm -f /run/hold_*   # those leases were the other server's
+    rm -f /run/hold_* /run/wait_*   # those leases were the other server's
     [ $tries -gt $((TRIES * configs)) ] || text="$1. Switching to $config_name ($WIREGUARD_ENDPOINT)"
   fi
   [ -z "$text" ] || log "$text"
@@ -133,15 +138,47 @@ reconnect() {
   else set_server || log "WireGuard rejected ${config_name:-the keys or endpoint}"; fi
 }
 
+tunnel_down() {
+  echo 5 > /run/wait_udp   # find out soon if the new connection works
+  reconnect "No answer through the tunnel"
+  [ $tries = 1 ] || webuis down   # most drops are over after the first try
+}
+
+# webuis <up|down>. While the VPN is down, the WebUIs' ports show a page that says so,
+# and pages that are already open are cut off. The clients keep running, and this
+# container still reaches them.
+webuis() {
+  [ "$shown" != "$1" ] || return 0
+  shown=$1
+  {
+    echo "flush set inet protonforward webuis"
+    [ "$1" = up ] || for p in $webui_ports; do echo "add element inet protonforward webuis { $p }"; done
+  } | nft -f -
+}
+
 # Sets $up to the seconds since boot, which don't jump when the clock is set.
 clock() { read -r up _ < /proc/uptime; up=${up%.*}; }
 
 # Ask Proton for a port, or renew it. Prints the port.
 #   request_port <udp|tcp> <public port wanted> <port it is delivered to>
+# Proton can be slow. Each request without an answer gives the next one twice as long,
+# up to a minute, and quick answers bring that down again. /run/wait_<udp|tcp> has it,
+# as this runs in a subshell.
 request_port() {
-  { reply=$(timeout 5 natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60); } 2>/dev/null || true   # also hides the shell's "Terminated"
-  echo "$reply" | sed -n 's/^Public IP address : //p' > /run/public_ip
-  echo "$reply" | sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p'
+  limit=$(cat /run/wait_$1 2>/dev/null || echo $WAIT)
+  clock; asked=$up
+  { reply=$(timeout $limit natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60); } 2>/dev/null || true   # also hides the shell's "Terminated"
+  clock; took=$((up - asked))
+  public=$(echo "$reply" | sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p')
+  if [ -z "$public" ]; then limit=$((limit * 2))
+  elif [ $took -ge 25 ]; then limit=60
+  elif [ $took -ge 10 ]; then limit=30
+  else limit=$WAIT; fi
+  [ $limit -le 60 ] || limit=60
+  echo $limit > /run/wait_$1
+  ip=$(echo "$reply" | sed -n 's/^Public IP address : //p')
+  [ -z "$ip" ] || echo "$ip" > /run/public_ip
+  echo "$public"
 }
 
 # get_port <slot> <current port>. Only the first can be delivered to its own
@@ -231,6 +268,7 @@ check_client() {
   type=$(setting "$1" TYPE) host=$(setting "$1" HOST) webui=$(setting "$1" PORT)
   case ${type:-qbittorrent} in qbittorrent | transmission | deluge) ;; *) die "CLIENT_$1_TYPE must be qbittorrent, transmission or deluge" ;; esac
   echo "$webui" | grep -Eq '^[0-9]{1,5}$' || die "CLIENT_$1_PORT must be the client's WebUI port"
+  [ "$webui" = "${STATUS_PORT:-}" ] || webui_ports="$webui_ports $webui"
   case ${host:=127.0.0.1} in 127.0.0.1 | localhost) return 0 ;; esac
   echo "$host" | grep -Eq '^(10(\.[0-9]{1,3}){3}|192\.168(\.[0-9]{1,3}){2}|172\.(1[6-9]|2[0-9]|3[01])(\.[0-9]{1,3}){2})$' ||
     die "CLIENT_$1_HOST must be 127.0.0.1 or a private IP, such as 10.0.0.2"
@@ -377,7 +415,7 @@ trap 'exit 0' TERM INT
 endpoints='' config_name=''
 read_configs
 load_firewall "$endpoints"
-clients=''
+clients='' webui_ports='' shown=up
 for n in 1 2 3 4 5; do
   [ -n "$(setting $n PORT)" ] || continue
   check_client $n
@@ -398,8 +436,11 @@ if [ -n "${STATUS_PORT:-}" ]; then
   log "Status page on port $STATUS_PORT"
 fi
 
+[ -z "$webui_ports" ] || nc -lk -p $DOWN_PORT -e /usr/local/share/protonforward-down.sh &
+
 while :; do
   delay=$RENEW slot=0 changed='' got=''
+  clock; begun=$up
   for n in $clients; do
     # since: when this port stopped working. warned: that it was logged
     who=$(label "$n")
@@ -408,6 +449,7 @@ while :; do
       eval "since_$n='' warned_$n=''"
       if [ $slot = 0 ] && [ $tries -gt 0 ]; then
         tries=0
+        webuis up
         log "Reconnected${config_name:+ with $config_name}"
       fi
       if [ "$new" != "$old" ]; then
@@ -425,8 +467,11 @@ while :; do
         else log "No port from Proton for $who. Still trying"; fi
       elif [ -z "$since$old" ]; then log "Waiting for a port from Proton${who:+ for $who}"; fi
       if [ $slot = 0 ]; then   # is it only the port, or the whole tunnel?
-        if ! tunnel_works; then delay=0; reconnect "No answer through the tunnel"
-        elif [ $((now - ${since:-$now})) -ge $STUCK ] && [ $((now - tried)) -ge $PATIENCE ]; then delay=0; reconnect "Still no port"; fi
+        if ! tunnel_works; then delay=0; tunnel_down
+        else
+          webuis up
+          if [ $((now - ${since:-$now})) -ge $STUCK ] && [ $((now - tried)) -ge $PATIENCE ]; then delay=0; reconnect "Still no port"; fi
+        fi
         break
       fi
     fi
@@ -440,9 +485,10 @@ while :; do
       [ "$n" = 0 ] || [ -z "$p" ] || update_client "$n" "$p"
     done
   fi
-  clock; next=$((up + delay))
+  # Renewals count from the last one's start: slow answers must not outlast the lease
+  if [ $delay = $RENEW ]; then next=$((begun + RENEW)); else clock; next=$((up + delay)); fi
   while clock; [ $up -lt $next ]; do
     sleep $WATCH & wait $!
-    tunnel_works || { reconnect "No answer through the tunnel"; break; }
+    tunnel_works || { tunnel_down; break; }
   done
 done

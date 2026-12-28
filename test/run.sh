@@ -4,7 +4,7 @@
 #   test/run.sh             every suite, side by side
 #   test/run.sh killswitch  just that one
 cd "$(dirname "$0")/.." || exit 1
-suites=(clients remote killswitch reconnect failover)
+suites=(clients remote killswitch reconnect failover slow)
 
 if [ $# = 0 ]; then
   docker build -q -t protonforward:test . >/dev/null || exit 1
@@ -68,7 +68,7 @@ case $suite in
   remote) opts=(-e "CLIENT_1_NAME=my qbit" -e "CLIENT_1_HOST=$wan.30" -e CLIENT_1_PORT=8484 -e CLIENT_1_USER=admin -e CLIENT_1_PASS=adminadmin
     -e CLIENT_2_PORT=8485 -e CLIENT_4_TYPE=deluge -e CLIENT_4_PORT=8112 -e CLIENT_4_PASS=wrong
     -e CLIENT_5_TYPE=transmission -e CLIENT_5_PORT=9999) ;;
-  killswitch | reconnect | failover) opts=(-e CLIENT_1_PORT=8484) ;;
+  killswitch | reconnect | failover | slow) opts=(-e CLIENT_1_PORT=8484) ;;
 esac
 # The remote suite uses a .conf file, with Windows line endings as the worst case
 keys=(-e WIREGUARD_PRIVATE_KEY="$cpriv" -e WIREGUARD_PUBLIC_KEY="$spub" -e "WIREGUARD_ENDPOINT=$wan.10:51820")
@@ -111,10 +111,10 @@ peer_soon() { wait_for 15 "[ \$(peer $1) = open ]" && echo open || echo closed; 
 logged() { docker logs "$p-vpn" 2>&1 | grep -c "$1"; }
 set_port() { docker exec "$p-server" sh -c "echo $1 > /tmp/port"; }
 
-# Leaks: anything leaving eth0 that isn't the encrypted tunnel
+# Leaks: anything leaving eth0 that isn't the encrypted tunnel, or the WebUI answering the browser on lan
 capture() {
   docker run -d --name "$p-cap" --network "container:$p-vpn" --cap-add NET_RAW --cap-add NET_ADMIN pft-tools \
-    tcpdump -lnni eth0 "src host $vip and not arp and not (udp and (dst host $wan.10 or dst host $wan.11) and dst port 51820)" >/dev/null
+    tcpdump -lnni eth0 "src host $vip and not arp and not (udp and (dst host $wan.10 or dst host $wan.11) and dst port 51820) and not (tcp src port 8484 and dst host $wan.30)" >/dev/null
   wait_for 10 "docker logs $p-cap 2>&1 | grep -q 'listening on'"
 }
 leaks() { docker logs "$p-cap" 2>/dev/null | grep -c .; docker rm -f "$p-cap" >/dev/null; }
@@ -190,14 +190,31 @@ killswitch)
   ok "Docker's DNS is blocked" "$(inside timeout 5 nslookup "$p-web" 127.0.0.11 >/dev/null 2>&1 && echo open || echo blocked)" blocked
   ok "healthcheck passes" "$(wait_for 30 "[ \$(docker inspect -f '{{.State.Health.Status}}' $p-vpn) = healthy ]" && echo yes)" yes
   capture; try_all; ok "no leaks with the VPN up" "$(leaks)" 0
+  ui() { curl -s -m 5 -H 'Host: 127.0.0.1:8484' "$@" "http://$(docker port "$p-vpn" 8484)/"; }
+  code() { ui -o /dev/null -w '%{http_code}'; }
+  ok "the WebUI opens with the VPN up" "$(code)" 200
+  # A browser that has the WebUI open the whole time
+  docker exec -d "$p-lan" python3 -c "
+import http.client, os, time
+c = http.client.HTTPConnection('$vip', 8484, timeout=5)
+def get(): c.request('GET', '/'); r = c.getresponse(); r.read(); return r.status
+open('/tmp/before', 'w').write(str(get()))
+while not os.path.exists('/tmp/go'): c.sock.sendall(b'GET / HTTP/1.1\r\nHost: $vip:8484\r\n\r\n'); r = http.client.HTTPResponse(c.sock); r.begin(); r.read(); time.sleep(1)
+"
+  held() { docker exec "$p-lan" ss -Htn state established "dst $vip:8484" | grep -c .; }
+  wait_for 10 '[ "$(held)" = 1 ]'; ok "a browser stays connected to it" "$(held)" 1
   docker stop -t 1 "$p-server" >/dev/null
   capture; try_all; ok "no leaks with the VPN server down" "$(leaks)" 0
   ok "no connection with the VPN server down" "$(web)" ""
   wait_for 130 '[ "$(logged "No port from Proton")" = 1 ]'
   ok "a lost port is logged once" "$(logged 'No port from Proton')" 1
   ok "the log has no noise from it" "$(logged Terminated)" 0
+  ok "the WebUI shows that the VPN is down" "$(code) $(ui | grep -c '<title>Check VPN status')" "503 1"
+  ok "the open browser is cut off" "$(held)" 0
+  ok "the client keeps running" "$(get -o /dev/null -w '%{http_code}' http://127.0.0.1:8484)" 200
   docker start "$p-server" >/dev/null
   wait_for 60 '[ "$(web)" = $net.10 ]'; ok "recovers when the server returns" "$(web)" $net.10
+  ok "the WebUI comes back with the VPN" "$(wait_for 30 '[ "$(code)" = 200 ]'; code)" 200
   ok "its recovery is logged" "$(wait_for 40 '[ "$(logged "working again")" = 1 ]' && echo yes)" yes
   docker exec "$p-vpn" ip link del wg0
   capture; try_all; ok "no leaks with wg0 deleted" "$(leaks)" 0
@@ -228,11 +245,28 @@ reconnect)
   # Losing only the port must not disturb a tunnel that works
   old=$(lport)
   docker exec "$p-server" nft 'table ip m { chain i { type filter hook input priority 0; iifname wg0 udp dport 5351 drop; }; }'
-  wait_for 120 '[ "$(logged "No port from Proton")" = 1 ]'
+  wait_for 180 '[ "$(logged "No port from Proton")" = 1 ]'
   ok "a lost port is noticed while the tunnel works" "$(logged 'No port from Proton') $(web)" "1 $net.10"
   ok "the tunnel is left alone" "$(lport) $(logged 'Reconnecting to Proton')" "$old 1"
   docker exec "$p-server" nft delete table ip m
-  ok "the port comes back on the same connection" "$(wait_for 30 '[ "$(logged "working again")" = 1 ]' && lport)" "$old"
+  ok "the port comes back on the same connection" "$(wait_for 60 '[ "$(logged "working again")" = 1 ]' && lport)" "$old"
+  ;;
+slow)
+  # Proton takes 8 seconds for each answer, and a request needs two
+  qbit client 8484
+  wait_for 90 '[ "$(logged "listening on port 40001")" = 1 ]'
+  old=$(docker exec "$p-vpn" wg show wg0 listen-port)
+  docker exec "$p-server" sh -c 'echo 8 > /tmp/slow'
+  waits() { docker exec "$p-vpn" cat /run/wait_udp /run/wait_tcp | tr '\n' ' '; }
+  wait_for 180 '[ "$(waits)" = "30 30 " ]'; ok "slow answers get more time" "$(waits)" "30 30 "
+  sleep 45   # both have been renewed since
+  docker exec "$p-server" rm -f /tmp/lapsed; set_port 40101
+  ok "the port is renewed all the same" "$(wait_for 90 '[ "$(logged "now listening on port 40101")" = 1 ]' && echo yes)" yes
+  sleep 45; ok "and always in time" "$(docker exec "$p-server" cat /tmp/lapsed 2>/dev/null | grep -c .)" 0
+  ok "slow answers aren't called a lost port" "$(logged 'No port from Proton\|Reconnecting')" 0
+  ok "the tunnel is left alone" "$(docker exec "$p-vpn" wg show wg0 listen-port) $(web)" "$old $net.10"
+  docker exec "$p-server" rm /tmp/slow
+  wait_for 90 '[ "$(waits)" = "15 15 " ]'; ok "quick answers bring the wait down" "$(waits)" "15 15 "
   ;;
 failover)
   qbit client 8484
