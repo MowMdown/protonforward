@@ -4,7 +4,7 @@
 #   test/run.sh             every suite, side by side
 #   test/run.sh killswitch  just that one
 cd "$(dirname "$0")/.." || exit 1
-suites=(clients remote killswitch reconnect failover)
+suites=(clients remote killswitch reconnect failover slow)
 
 if [ $# = 0 ]; then
   docker build -q -t protonforward:test . >/dev/null || exit 1
@@ -68,7 +68,7 @@ case $suite in
   remote) opts=(-e "CLIENT_1_NAME=my qbit" -e "CLIENT_1_HOST=$wan.30" -e CLIENT_1_PORT=8484 -e CLIENT_1_USER=admin -e CLIENT_1_PASS=adminadmin
     -e CLIENT_2_PORT=8485 -e CLIENT_4_TYPE=deluge -e CLIENT_4_PORT=8112 -e CLIENT_4_PASS=wrong
     -e CLIENT_5_TYPE=transmission -e CLIENT_5_PORT=9999) ;;
-  killswitch | reconnect | failover) opts=(-e CLIENT_1_PORT=8484) ;;
+  killswitch | reconnect | failover | slow) opts=(-e CLIENT_1_PORT=8484) ;;
 esac
 # The remote suite uses a .conf file, with Windows line endings as the worst case
 keys=(-e WIREGUARD_PRIVATE_KEY="$cpriv" -e WIREGUARD_PUBLIC_KEY="$spub" -e "WIREGUARD_ENDPOINT=$wan.10:51820")
@@ -245,11 +245,28 @@ reconnect)
   # Losing only the port must not disturb a tunnel that works
   old=$(lport)
   docker exec "$p-server" nft 'table ip m { chain i { type filter hook input priority 0; iifname wg0 udp dport 5351 drop; }; }'
-  wait_for 120 '[ "$(logged "No port from Proton")" = 1 ]'
+  wait_for 180 '[ "$(logged "No port from Proton")" = 1 ]'
   ok "a lost port is noticed while the tunnel works" "$(logged 'No port from Proton') $(web)" "1 $net.10"
   ok "the tunnel is left alone" "$(lport) $(logged 'Reconnecting to Proton')" "$old 1"
   docker exec "$p-server" nft delete table ip m
-  ok "the port comes back on the same connection" "$(wait_for 30 '[ "$(logged "working again")" = 1 ]' && lport)" "$old"
+  ok "the port comes back on the same connection" "$(wait_for 60 '[ "$(logged "working again")" = 1 ]' && lport)" "$old"
+  ;;
+slow)
+  # Proton takes 8 seconds for each answer, and a request needs two
+  qbit client 8484
+  wait_for 90 '[ "$(logged "listening on port 40001")" = 1 ]'
+  old=$(docker exec "$p-vpn" wg show wg0 listen-port)
+  docker exec "$p-server" sh -c 'echo 8 > /tmp/slow'
+  waits() { docker exec "$p-vpn" cat /run/wait_udp /run/wait_tcp | tr '\n' ' '; }
+  wait_for 180 '[ "$(waits)" = "30 30 " ]'; ok "slow answers get more time" "$(waits)" "30 30 "
+  sleep 45   # both have been renewed since
+  docker exec "$p-server" rm -f /tmp/lapsed; set_port 40101
+  ok "the port is renewed all the same" "$(wait_for 90 '[ "$(logged "now listening on port 40101")" = 1 ]' && echo yes)" yes
+  sleep 45; ok "and always in time" "$(docker exec "$p-server" cat /tmp/lapsed 2>/dev/null | grep -c .)" 0
+  ok "slow answers aren't called a lost port" "$(logged 'No port from Proton\|Reconnecting')" 0
+  ok "the tunnel is left alone" "$(docker exec "$p-vpn" wg show wg0 listen-port) $(web)" "$old $net.10"
+  docker exec "$p-server" rm /tmp/slow
+  wait_for 90 '[ "$(waits)" = "15 15 " ]'; ok "quick answers bring the wait down" "$(waits)" "15 15 "
   ;;
 failover)
   qbit client 8484

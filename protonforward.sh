@@ -10,6 +10,7 @@ PATIENCE=60   # seconds something may take to start before it's logged as a prob
 EXTRA_PORT=56789   # Proton delivers the 2nd to 5th ports here, and up
 DOWN_PORT=56788   # answers for the WebUIs while the VPN is down
 RENEW=30   # seconds between renewals. A lease lasts 60, which leaves time to reconnect and keep the port
+WAIT=15   # seconds Proton gets to answer a port request, at first
 WATCH=3   # seconds between checks that the tunnel still works
 TRIES=3   # connections to try before moving to the next .conf file
 STUCK=120   # seconds without a port before a tunnel that works is reconnected
@@ -129,7 +130,7 @@ reconnect() {
   wg set wg0 peer "$WIREGUARD_PUBLIC_KEY" remove 2>/dev/null || true
   if [ $configs -gt 1 ] && [ $tries -gt 1 ] && [ $((tries % TRIES)) = 1 ]; then
     use_config $((config % configs + 1))
-    rm -f /run/hold_*   # those leases were the other server's
+    rm -f /run/hold_* /run/wait_*   # those leases were the other server's
     [ $tries -gt $((TRIES * configs)) ] || text="$1. Switching to $config_name ($WIREGUARD_ENDPOINT)"
   fi
   [ -z "$text" ] || log "$text"
@@ -138,6 +139,7 @@ reconnect() {
 }
 
 tunnel_down() {
+  echo 5 > /run/wait_udp   # find out soon if the new connection works
   reconnect "No answer through the tunnel"
   [ $tries = 1 ] || webuis down   # most drops are over after the first try
 }
@@ -159,10 +161,24 @@ clock() { read -r up _ < /proc/uptime; up=${up%.*}; }
 
 # Ask Proton for a port, or renew it. Prints the port.
 #   request_port <udp|tcp> <public port wanted> <port it is delivered to>
+# Proton can be slow. Each request without an answer gives the next one twice as long,
+# up to a minute, and quick answers bring that down again. /run/wait_<udp|tcp> has it,
+# as this runs in a subshell.
 request_port() {
-  { reply=$(timeout 5 natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60); } 2>/dev/null || true   # also hides the shell's "Terminated"
-  echo "$reply" | sed -n 's/^Public IP address : //p' > /run/public_ip
-  echo "$reply" | sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p'
+  limit=$(cat /run/wait_$1 2>/dev/null || echo $WAIT)
+  clock; asked=$up
+  { reply=$(timeout $limit natpmpc -g $GATEWAY -a "$2" "$3" "$1" 60); } 2>/dev/null || true   # also hides the shell's "Terminated"
+  clock; took=$((up - asked))
+  public=$(echo "$reply" | sed -n 's/^Mapped public port \([0-9]*\) .*/\1/p')
+  if [ -z "$public" ]; then limit=$((limit * 2))
+  elif [ $took -ge 25 ]; then limit=60
+  elif [ $took -ge 10 ]; then limit=30
+  else limit=$WAIT; fi
+  [ $limit -le 60 ] || limit=60
+  echo $limit > /run/wait_$1
+  ip=$(echo "$reply" | sed -n 's/^Public IP address : //p')
+  [ -z "$ip" ] || echo "$ip" > /run/public_ip
+  echo "$public"
 }
 
 # get_port <slot> <current port>. Only the first can be delivered to its own
@@ -424,6 +440,7 @@ fi
 
 while :; do
   delay=$RENEW slot=0 changed='' got=''
+  clock; begun=$up
   for n in $clients; do
     # since: when this port stopped working. warned: that it was logged
     who=$(label "$n")
@@ -468,7 +485,8 @@ while :; do
       [ "$n" = 0 ] || [ -z "$p" ] || update_client "$n" "$p"
     done
   fi
-  clock; next=$((up + delay))
+  # Renewals count from the last one's start: slow answers must not outlast the lease
+  if [ $delay = $RENEW ]; then next=$((begun + RENEW)); else clock; next=$((up + delay)); fi
   while clock; [ $up -lt $next ]; do
     sleep $WATCH & wait $!
     tunnel_works || { tunnel_down; break; }
