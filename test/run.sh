@@ -259,10 +259,11 @@ slow)
   docker exec "$p-server" sh -c 'echo 8 > /tmp/slow'
   waits() { docker exec "$p-vpn" cat /run/wait_udp /run/wait_tcp | tr '\n' ' '; }
   wait_for 180 '[ "$(waits)" = "30 30 " ]'; ok "slow answers get more time" "$(waits)" "30 30 "
-  sleep 45   # both have been renewed since
-  docker exec "$p-server" rm -f /tmp/lapsed; set_port 40101
-  ok "the port is renewed all the same" "$(wait_for 90 '[ "$(logged "now listening on port 40101")" = 1 ]' && echo yes)" yes
-  sleep 45; ok "and always in time" "$(docker exec "$p-server" cat /tmp/lapsed 2>/dev/null | grep -c .)" 0
+  docker exec "$p-server" rm -f /tmp/lapsed
+  sleep 80; ok "the port is always renewed in time" "$(docker exec "$p-server" cat /tmp/lapsed 2>/dev/null | grep -c .)" 0
+  # A change can fall between the UDP and TCP requests, which takes 65 seconds more
+  set_port 40101
+  ok "a port change still arrives" "$(wait_for 180 '[ "$(logged "now listening on port 40101")" = 1 ]' && echo yes)" yes
   ok "slow answers aren't called a lost port" "$(logged 'No port from Proton\|Reconnecting')" 0
   ok "the tunnel is left alone" "$(docker exec "$p-vpn" wg show wg0 listen-port) $(web)" "$old $net.10"
   docker exec "$p-server" rm /tmp/slow
